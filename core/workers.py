@@ -213,6 +213,11 @@ class BatchUpdateWorker(QThread):
                 scraper = SCRAPERS.get(source)
                 if scraper:
                     try:
+                        if source == "nicomanga" and hasattr(scraper, "canonical_manga_url"):
+                            canonical_url = scraper.canonical_manga_url(url, fallback_title=title)
+                            if canonical_url and canonical_url != url:
+                                db.update_manga_source_url(m_id, canonical_url)
+                                url = canonical_url
                         chs = scraper.get_chapters(url)
                         if chs:
                             db.save_chapters(m_id, chs, source)

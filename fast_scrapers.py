@@ -421,8 +421,76 @@ class NicoMangaFastScraper(BaseFastScraper):
     source_name = "NicoManga"
     base_url = "https://nicomanga.com"
 
+    def _keyword_from_url(self, url, fallback_title=""):
+        raw = str(url or "").strip()
+        fallback = str(fallback_title or "").strip()
+        if not raw:
+            return fallback
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.path.lower() == "/manga-list.html":
+            keyword = urllib.parse.parse_qs(parsed.query).get("n", [""])[0]
+            normalized = self._normalize_search_keyword(keyword)
+            if re.fullmatch(r"MANGA\d+", normalized):
+                return fallback
+            return keyword or fallback
+
+        path = parsed.path.strip("/")
+        if not path:
+            return fallback
+
+        last_part = path.split("/")[-1]
+        last_part = re.sub(r"\.html$", "", last_part, flags=re.IGNORECASE)
+        if re.fullmatch(r"[0-9a-f]{6,}", last_part, re.IGNORECASE):
+            if len(path.split("/")) >= 2:
+                last_part = path.split("/")[-2]
+        last_part = re.sub(r"^manga[-_]?", "", last_part, flags=re.IGNORECASE)
+        last_part = re.sub(r"^chapter[-_].*$", "", last_part, flags=re.IGNORECASE).strip("-_ ")
+        normalized = self._normalize_search_keyword(last_part)
+        if not last_part or re.fullmatch(r"\d+", last_part) or re.fullmatch(r"MANGA\d+", normalized):
+            return fallback
+        return last_part
+
+    def _normalize_search_keyword(self, keyword):
+        text = urllib.parse.unquote_plus(str(keyword or "")).strip()
+        text = re.sub(r"[-_]+", " ", text)
+        text = re.sub(r"^manga\s+", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text.upper()
+
+    def _build_search_url(self, keyword):
+        normalized = self._normalize_search_keyword(keyword)
+        return f"{self.base_url}/manga-list.html?n={urllib.parse.quote_plus(normalized)}"
+
+    def canonical_manga_url(self, manga_url, fallback_title=""):
+        keyword = self._keyword_from_url(manga_url, fallback_title=fallback_title)
+        if not keyword:
+            return self._abs_url(manga_url)
+        return self._build_search_url(keyword)
+
+    def _resolve_manga_url(self, manga_url):
+        if not manga_url:
+            return manga_url
+        normalized_url = self.canonical_manga_url(manga_url)
+        keyword = self._keyword_from_url(normalized_url)
+        list_res = self._request("GET", normalized_url)
+        list_res.raise_for_status()
+        list_soup = bs4.BeautifulSoup(list_res.text, 'html.parser')
+
+        best_href = ""
+        target_keyword = self._normalize_search_keyword(keyword)
+        for el in list_soup.select('.manga-card a.manga-title'):
+            href = self._abs_url(el.get('href', ''))
+            title = self._normalize_search_keyword(el.get('title') or el.get_text(" ", strip=True))
+            if not href:
+                continue
+            if title == target_keyword:
+                return href
+            if not best_href:
+                best_href = href
+        return best_href or normalized_url
+
     def search(self, keyword):
-        search_url = f"{self.base_url}/manga-list.html?n={urllib.parse.quote(keyword)}"
+        search_url = self._build_search_url(keyword)
         res = self._request("GET", search_url)
         res.raise_for_status()
         soup = bs4.BeautifulSoup(res.text, 'html.parser')
@@ -440,6 +508,7 @@ class NicoMangaFastScraper(BaseFastScraper):
         return mangas
 
     def get_chapters_and_cover(self, manga_url):
+        manga_url = self._resolve_manga_url(manga_url)
         res = self._request("GET", manga_url)
         res.raise_for_status()
         soup = bs4.BeautifulSoup(res.text, 'html.parser')

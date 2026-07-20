@@ -720,6 +720,18 @@ class DetailDialog(QDialog):
             pass
         title = title_zh or title_jp or title_romaji or ""
         self.log(f"正在检查: {title} ({source})")
+        if source == "nicomanga":
+            try:
+                from core.scrapers_registry import SCRAPERS
+                scraper = SCRAPERS.get("nicomanga")
+                if scraper and hasattr(scraper, "canonical_manga_url"):
+                    canonical_url = scraper.canonical_manga_url(url, fallback_title=title)
+                    if canonical_url and canonical_url != url:
+                        db.update_manga_source_url(self.manga_id, canonical_url)
+                        url = canonical_url
+                        self.manga_info["source_url"] = canonical_url
+            except Exception:
+                pass
         self.workthread = WorkerThread("get_chapters", {"url": url, "source": source, "title": title})
         self.workthread.finished_signal.connect(self.on_refresh_done)
         self.workthread.error_signal.connect(lambda e: self.log(f"错误：{e}"))
