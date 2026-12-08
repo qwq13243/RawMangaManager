@@ -258,7 +258,76 @@ class SettingsDialog(QDialog):
         form_detect.addRow("字号范围 (px)", font_row)
 
         self.toolbox.addItem(page_detect, "检测设置")
-        
+
+        # --- Page 4: 术语表专用 API ---
+        page_glossary = QWidget()
+        form_glossary = QFormLayout(page_glossary)
+
+        self.cb_glossary_api_enabled = QCheckBox("启用独立的术语表 / 联网查译名 API（不占用主翻译 RPM）")
+        self.cb_glossary_api_enabled.setChecked(db.get_setting('saber_glossary_api_enabled', '0') == '1')
+        self.cb_glossary_api_enabled.setToolTip(
+            "开启后，术语表联网搜索/校准与每话自动追加术语将使用下方独立 API；\n"
+            "可接入支持联网搜索的 OpenAI 兼容模型（如 Perplexity / Gemini Search / 联网版模型等）。"
+        )
+        form_glossary.addRow(self.cb_glossary_api_enabled)
+
+        self.glossary_provider_combo = QComboBox()
+        self.glossary_provider_combo.addItems(provider_registry.keys())
+        cur_g_provider = db.get_setting('saber_glossary_provider', 'custom') or 'custom'
+        self.glossary_provider_combo.setCurrentText(cur_g_provider)
+        self.glossary_provider_combo.currentTextChanged.connect(self.on_glossary_provider_changed)
+        form_glossary.addRow("术语服务提供商", self.glossary_provider_combo)
+
+        self.glossary_api_key_input = QLineEdit(db.get_setting('saber_glossary_api_key', ''))
+        self.glossary_api_key_input.setEchoMode(QLineEdit.Password)
+        self.glossary_api_key_input.setPlaceholderText("请输入术语专用 API Key")
+        form_glossary.addRow("API Key", self.glossary_api_key_input)
+
+        self.glossary_base_url_input = QLineEdit(db.get_setting('saber_glossary_base_url', ''))
+        self.glossary_base_url_input.setPlaceholderText("例如 https://api.perplexity.ai 或 OpenAI 兼容 /v1 地址")
+        form_glossary.addRow("服务地址 Base URL", self.glossary_base_url_input)
+        self.lbl_glossary_base_url_hint = QLabel(
+            "<span style='color:gray; font-size:10px;'>选“custom”时填自己的 OpenAI 兼容地址</span>"
+        )
+        form_glossary.addRow(self.lbl_glossary_base_url_hint)
+
+        g_model_row = QHBoxLayout()
+        self.glossary_model_combo = QComboBox()
+        self.glossary_model_combo.setEditable(True)
+        self.glossary_model_combo.setMinimumWidth(240)
+        saved_g_model = db.get_setting('saber_glossary_model_name', '')
+        saved_g_models = []
+        try:
+            saved_g_models = json.loads(db.get_setting('saber_glossary_model_list', '[]') or '[]')
+        except Exception:
+            saved_g_models = []
+        for name in saved_g_models:
+            self.glossary_model_combo.addItem(str(name))
+        if saved_g_model:
+            if self.glossary_model_combo.findText(saved_g_model) < 0:
+                self.glossary_model_combo.addItem(saved_g_model)
+            self.glossary_model_combo.setCurrentText(saved_g_model)
+        self.btn_glossary_models = QPushButton("🔄 获取模型列表")
+        self.btn_glossary_models.clicked.connect(self.on_fetch_glossary_models)
+        g_model_row.addWidget(self.glossary_model_combo, 1)
+        g_model_row.addWidget(self.btn_glossary_models)
+        form_glossary.addRow("术语模型名称", g_model_row)
+
+        self.cb_glossary_web_search = QCheckBox("该模型自带联网搜索能力（详情页查译名时直接联网检索台版/标准译名）")
+        self.cb_glossary_web_search.setChecked(db.get_setting('saber_glossary_web_search', '1') == '1')
+        form_glossary.addRow(self.cb_glossary_web_search)
+
+        self.btn_glossary_test = QPushButton("🔗 测试术语 API 连接")
+        self.btn_glossary_test.setStyleSheet("background: #009688; color: white; font-weight: bold; padding: 5px;")
+        self.btn_glossary_test.clicked.connect(self.on_test_glossary_connection)
+        form_glossary.addRow(self.btn_glossary_test)
+
+        self.cb_glossary_api_enabled.toggled.connect(self._on_glossary_api_toggled)
+        self.on_glossary_provider_changed(self.glossary_provider_combo.currentText())
+        self._on_glossary_api_toggled(self.cb_glossary_api_enabled.isChecked())
+
+        self.toolbox.addItem(page_glossary, "术语表专用 API")
+
         layout.addWidget(self.toolbox)
         
         btn_save = QPushButton("保存并关闭")
@@ -309,6 +378,97 @@ class SettingsDialog(QDialog):
     def _on_detector_changed(self):
         is_dbnet = (self.detector_combo.currentData() == "default")
         self.detect_size_combo.setEnabled(is_dbnet)
+
+    def _on_glossary_api_toggled(self, checked):
+        for w in (
+            self.glossary_provider_combo,
+            self.glossary_api_key_input,
+            self.glossary_base_url_input,
+            self.glossary_model_combo,
+            self.btn_glossary_models,
+            self.cb_glossary_web_search,
+            self.btn_glossary_test,
+        ):
+            w.setEnabled(bool(checked))
+
+    def on_glossary_provider_changed(self, provider):
+        from core.trans import registry as provider_registry
+        spec = provider_registry.get(provider)
+        builtin = spec.default_base_url if spec else ""
+        editable = bool(spec and spec.capabilities.base_url_from_settings)
+        if editable:
+            saved = db.get_setting('saber_glossary_base_url', '')
+            self.glossary_base_url_input.setText(saved)
+            self.glossary_base_url_input.setReadOnly(False)
+            self.glossary_base_url_input.setStyleSheet("")
+            self.lbl_glossary_base_url_hint.setText(
+                "<span style='color:gray; font-size:10px;'>"
+                "自定义服务：填 OpenAI 兼容地址，一般以 /v1 结尾</span>"
+            )
+        else:
+            self.glossary_base_url_input.setText(builtin)
+            self.glossary_base_url_input.setReadOnly(True)
+            self.glossary_base_url_input.setStyleSheet("background: #F0F0F0; color: #666;")
+            self.lbl_glossary_base_url_hint.setText(
+                "<span style='color:gray; font-size:10px;'>内置服务地址（自动使用，不可编辑）</span>"
+            )
+
+    def _current_glossary_base_url(self):
+        from core.trans import registry as provider_registry
+        provider = self.glossary_provider_combo.currentText()
+        spec = provider_registry.get(provider)
+        if spec is not None and spec.capabilities.base_url_from_settings:
+            return self.glossary_base_url_input.text().strip()
+        return provider_registry.base_url_for(provider, self.glossary_base_url_input.text().strip())
+
+    def on_fetch_glossary_models(self):
+        from core.saber.translator import list_models
+        provider = self.glossary_provider_combo.currentText()
+        base_url = self._current_glossary_base_url()
+        api_key = self.glossary_api_key_input.text().strip()
+        if provider == 'custom' and not base_url:
+            QMessageBox.warning(self, "提示", "请先填写术语专用服务的 Base URL")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            models, error = list_models(base_url, api_key)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not models:
+            QMessageBox.warning(self, "获取失败", f"未能获取模型列表：\n{error}\n\n地址：{base_url}")
+            return
+        current = self.glossary_model_combo.currentText().strip()
+        self.glossary_model_combo.clear()
+        self.glossary_model_combo.addItems(models)
+        if current and current in models:
+            self.glossary_model_combo.setCurrentText(current)
+        elif current:
+            self.glossary_model_combo.addItem(current)
+            self.glossary_model_combo.setCurrentText(current)
+        self._fetched_glossary_models = models
+        QMessageBox.information(self, "获取成功", f"共获取到 {len(models)} 个模型，请在“术语模型名称”里选择。")
+
+    def on_test_glossary_connection(self):
+        provider = self.glossary_provider_combo.currentText()
+        api_key = self.glossary_api_key_input.text().strip()
+        model_name = self.glossary_model_combo.currentText().strip()
+        base_url = self._current_glossary_base_url()
+        if provider == 'custom' and not base_url:
+            QMessageBox.warning(self, "提示", "自定义服务需要填写 Base URL")
+            return
+        if not model_name:
+            QMessageBox.warning(self, "提示", "请填写或选择术语模型名称")
+            return
+        from core.saber.translator import test_connection
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            success, msg = test_connection(provider, api_key, model_name, base_url)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if success:
+            QMessageBox.information(self, "连接成功", f"术语专用 API 测试通过！\n{msg}\n\n模型：{model_name}")
+        else:
+            QMessageBox.critical(self, "连接失败", f"术语专用 API 测试未通过：\n{msg}")
 
     def on_fetch_models(self):
         """拉取服务商支持的模型列表，填进下拉框。"""
@@ -408,6 +568,22 @@ class SettingsDialog(QDialog):
         db.set_setting("saber_detect_expand_right", str(self.spin_expand_right.value()))
         db.set_setting("saber_mask_dilate_size", str(self.spin_mask_dilate.value()))
         db.set_setting("saber_mask_box_expand_ratio", str(self.spin_box_expand.value()))
+
+        # 术语表专用 API
+        g_provider = self.glossary_provider_combo.currentText()
+        g_model = self.glossary_model_combo.currentText().strip()
+        db.set_setting("saber_glossary_api_enabled", "1" if self.cb_glossary_api_enabled.isChecked() else "0")
+        db.set_setting("saber_glossary_provider", g_provider)
+        db.set_setting("saber_glossary_api_key", self.glossary_api_key_input.text().strip())
+        db.set_setting("saber_glossary_model_name", g_model)
+        if g_provider == 'custom':
+            db.set_setting("saber_glossary_base_url", self.glossary_base_url_input.text().strip())
+        g_models = getattr(self, '_fetched_glossary_models', None)
+        if g_models is None:
+            g_models = [self.glossary_model_combo.itemText(i) for i in range(self.glossary_model_combo.count())]
+        db.set_setting("saber_glossary_model_list", json.dumps(g_models, ensure_ascii=False))
+        db.set_setting("saber_glossary_web_search", "1" if self.cb_glossary_web_search.isChecked() else "0")
+
         db.repos.settings.set_many({})      # 预留：批量接口就位（当前逐项写，语义不变）
 
         self.accept()

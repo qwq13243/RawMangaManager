@@ -109,6 +109,34 @@ class SaberConfig:
         return db.get_setting('saber_auto_glossary', '1') == '1'
 
     @property
+    def glossary_api_enabled(self):
+        return db.get_setting('saber_glossary_api_enabled', '0') == '1'
+
+    @property
+    def glossary_provider(self):
+        return db.get_setting('saber_glossary_provider', 'custom') or 'custom'
+
+    @property
+    def glossary_api_key(self):
+        return db.get_setting('saber_glossary_api_key', '')
+
+    @property
+    def glossary_base_url(self):
+        from core.trans import registry as provider_registry
+        return provider_registry.base_url_for(
+            self.glossary_provider,
+            db.get_setting('saber_glossary_base_url', ''),
+        )
+
+    @property
+    def glossary_model_name(self):
+        return db.get_setting('saber_glossary_model_name', '')
+
+    @property
+    def glossary_web_search(self):
+        return db.get_setting('saber_glossary_web_search', '1') == '1'
+
+    @property
     def max_retries(self):
         return int(db.get_setting('saber_max_retries', str(DEFAULT_TRANSLATION_MAX_RETRIES)))
         

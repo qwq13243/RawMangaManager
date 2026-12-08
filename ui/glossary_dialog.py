@@ -67,7 +67,10 @@ class _WebGlossaryLookupThread(QThread):
 
     def run(self):
         try:
-            from core.saber.translator import run_glossary_llm_call
+            from core.saber.translator import (
+                is_dedicated_glossary_search_enabled,
+                run_glossary_llm_call,
+            )
 
             result = lookup_web_glossary(
                 title_jp=self.title_jp,
@@ -77,6 +80,7 @@ class _WebGlossaryLookupThread(QThread):
                 subject_id=self.subject_id,
                 skip_updated=self.skip_updated,
                 llm_call=run_glossary_llm_call,
+                dedicated_search_llm=is_dedicated_glossary_search_enabled(),
             )
             self.done_signal.emit(result)
         except Exception as err:      # noqa: BLE001
@@ -303,7 +307,13 @@ class GlossaryDialog(QDialog):
         if use_subject_id is None and isinstance(self.store.web_subject, dict) and self.store.web_subject.get("id"):
             use_subject_id = int(self.store.web_subject["id"])
 
-        self._set_busy(True, "正在联网查询 Bangumi / 维基角色译名，请稍候...")
+        from core.saber.translator import is_dedicated_glossary_search_enabled
+        busy_msg = (
+            "正在联网查询（Bangumi + 专用联网术语 API），请稍候..."
+            if is_dedicated_glossary_search_enabled()
+            else "正在联网查询 Bangumi / 维基角色译名，请稍候..."
+        )
+        self._set_busy(True, busy_msg)
         self._lookup_thread = _WebGlossaryLookupThread(
             title_jp=title_jp,
             title_zh=title_zh,
@@ -326,12 +336,14 @@ class GlossaryDialog(QDialog):
         self._set_busy(True, f"正在 Bangumi 搜索「{kw.strip()}」...")
         from core.saber.glossary import search_bangumi_subjects
 
+        errors: List[str] = []
         try:
-            cands = search_bangumi_subjects([kw.strip()], limit=8)
+            cands = search_bangumi_subjects([kw.strip()], limit=8, errors=errors)
         finally:
             self._set_busy(False)
         if not cands:
-            QMessageBox.information(self, "未找到", f"Bangumi 未找到与「{kw.strip()}」相关的漫画条目。")
+            detail = f"\n\n错误详情：{errors[0]}" if errors else ""
+            QMessageBox.information(self, "未找到", f"Bangumi 未找到与「{kw.strip()}」相关的漫画条目。{detail}")
             return
         labels = [
             f"{c['name_cn'] or c['name']}  |  {c['name']}  (ID:{c['id']})"
@@ -347,7 +359,9 @@ class GlossaryDialog(QDialog):
         self._set_busy(False)
         chosen = result.get("chosen")
         candidates = result.get("candidates") or []
-        if chosen is None and candidates:
+        sources_used = result.get("sources_used") or []
+        errors = result.get("errors") or []
+        if chosen is None and candidates and not sources_used:
             # 没达到高置信度自动匹配，弹出候选列表让用户确认，绝不误匹配
             labels = [
                 f"{c['name_cn'] or c['name']}  |  {c['name']}  (ID:{c['id']})"
@@ -370,15 +384,16 @@ class GlossaryDialog(QDialog):
         added = stats.get("added") or []
         calibrated = stats.get("calibrated") or []
         skipped = stats.get("skipped") or []
-        sources_used = result.get("sources_used") or []
 
         self.store = new_store
         self._reload_table()
         summary = f"新增 {len(added)} 条 · 校准 {len(calibrated)} 条 · 跳过已更新 {len(skipped)} 条"
         if sources_used:
             summary = f"来源：{' + '.join(sources_used)} | {summary}"
+        elif errors:
+            summary = f"查询受阻：{errors[0]}（请检查代理/网络，或在「设置 → 术语表专用 API」配置专用搜索模型）"
         elif not added and not calibrated:
-            summary = "未查到更多可补全的角色译名（可点击右上角「换一部作品」手动搜索）"
+            summary = "未查到更多可补全的角色译名（可点击右上角「换一部作品」手动搜索，或在设置中配置专用术语搜索 API）"
         self._refresh_status_label(summary)
 
     def _on_web_lookup_error(self, message: str):

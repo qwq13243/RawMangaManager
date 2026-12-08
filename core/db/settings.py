@@ -97,6 +97,13 @@ _CHECKS = (
     ("saber_rpm_limit", int, 60),
     ("saber_low_rpm_mode", bool, False),
     ("saber_auto_glossary", bool, True),         # 每话翻完自动静默增量提取术语表（不联网）
+    ("saber_glossary_api_enabled", bool, False), # 启用独立的术语表/联网查译名专用 API
+    ("saber_glossary_provider", str, "custom"),
+    ("saber_glossary_base_url", str, ""),
+    ("saber_glossary_api_key", str, ""),
+    ("saber_glossary_model_name", str, ""),
+    ("saber_glossary_model_list", list, []),
+    ("saber_glossary_web_search", bool, True),   # 专用术语 API 是否自带联网搜索能力
     ("saber_render_auto_font", bool, True),
     ("saber_render_font_min", int, 14),
     ("saber_render_font_max", int, 42),

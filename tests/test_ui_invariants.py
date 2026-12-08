@@ -1196,10 +1196,28 @@ def test_settings_dialog_persists_detector_and_detect_size():
         assert dlg2.detector_combo.currentData() == "rtdetr"
         assert dlg2.detect_size_combo.currentData() == 2048
         assert dlg2.cb_auto_glossary.isChecked() is True
+        assert dlg2.cb_glossary_api_enabled.isChecked() is False
+        assert dlg2.glossary_model_combo.isEnabled() is False
+
         dlg2.cb_auto_glossary.setChecked(False)
+        dlg2.cb_glossary_api_enabled.setChecked(True)
+        assert dlg2.glossary_model_combo.isEnabled() is True
+        dlg2.glossary_provider_combo.setCurrentText("custom")
+        dlg2.glossary_base_url_input.setText("https://api.example.com/v1")
+        dlg2.glossary_api_key_input.setText("test-glossary-key")
+        dlg2.glossary_model_combo.setEditText("sonar-pro")
+        dlg2.cb_glossary_web_search.setChecked(True)
         dlg2.save_settings()
         dlg2.close()
+
         assert db.get_setting("saber_auto_glossary") == "0"
+        assert db.get_setting("saber_glossary_api_enabled") == "1"
+        assert db.get_setting("saber_glossary_base_url") == "https://api.example.com/v1"
+        assert db.get_setting("saber_glossary_model_name") == "sonar-pro"
+        assert db.get_setting("saber_glossary_web_search") == "1"
+
+        from core.saber.translator import is_dedicated_glossary_search_enabled
+        assert is_dedicated_glossary_search_enabled() is True
     finally:
         _cleanup()
 

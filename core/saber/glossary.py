@@ -19,15 +19,40 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 logger = logging.getLogger("SaberGlossary")
 
 BGM_API_BASE = "https://api.bgm.tv/v0"
+BGM_LEGACY_SEARCH = "https://api.bgm.tv/search/subject"
 BGM_HEADERS = {
     "User-Agent": "RawMangaManager/1.0 (glossary-lookup)",
     "Accept": "application/json",
 }
 WIKI_API_URL = "https://zh.wikipedia.org/w/api.php"
+
+
+def _make_http_session() -> requests.Session:
+    """带自动重试的会话，避免代理偶发 SSL EOF / 10053 断连导致静默搜不到。"""
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=2,
+        backoff_factor=0.4,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET", "POST"),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update(BGM_HEADERS)
+    return session
+
+
+_HTTP = _make_http_session()
 
 SOURCE_LABELS = {
     "manual": "手动",
@@ -422,14 +447,14 @@ def _compact_gender(gender_raw: str) -> str:
     return ""
 
 
-def _fetch_bgm_character_detail(char_item: Dict[str, Any], timeout: float = 8.0) -> Optional[GlossaryEntry]:
+def _fetch_bgm_character_detail(char_item: Dict[str, Any], timeout: float = 10.0) -> Optional[GlossaryEntry]:
     cid = char_item.get("id")
     jp_name = str(char_item.get("name") or "").strip()
     relation = str(char_item.get("relation") or "").strip()
     if not cid or not jp_name:
         return None
     try:
-        resp = requests.get(f"{BGM_API_BASE}/characters/{cid}", headers=BGM_HEADERS, timeout=timeout)
+        resp = _HTTP.get(f"{BGM_API_BASE}/characters/{cid}", timeout=timeout)
         if resp.status_code != 200:
             return None
         detail = resp.json()
@@ -456,60 +481,109 @@ def _fetch_bgm_character_detail(char_item: Dict[str, Any], timeout: float = 8.0)
     )
 
 
-def search_bangumi_subjects(queries: Sequence[str], *, limit: int = 5, timeout: float = 10.0) -> List[Dict[str, Any]]:
-    """按日文名/中文名搜索 Bangumi 漫画条目（type=1）。"""
+def search_bangumi_subjects(
+    queries: Sequence[str],
+    *,
+    limit: int = 5,
+    timeout: float = 12.0,
+    errors: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """按日文名/中文名搜索 Bangumi 漫画条目（type=1），v0 失败或无结果时回退旧搜索接口。"""
     clean_queries = [q.strip() for q in queries if q and q.strip()]
     if not clean_queries:
         return []
 
     seen_ids = set()
     candidates: List[Dict[str, Any]] = []
-    for query in clean_queries[:2]:
+    for query in clean_queries[:3]:
         try:
-            resp = requests.post(
+            resp = _HTTP.post(
                 f"{BGM_API_BASE}/search/subjects",
-                headers={**BGM_HEADERS, "Content-Type": "application/json"},
+                headers={"Content-Type": "application/json"},
                 json={"keyword": query, "filter": {"type": [1]}},
                 params={"limit": limit},
                 timeout=timeout,
             )
             if resp.status_code != 200:
-                continue
-            for item in (resp.json().get("data") or []):
-                sid = item.get("id")
-                if not sid or sid in seen_ids:
-                    continue
-                seen_ids.add(sid)
-                score = _title_match_score(clean_queries, item)
-                candidates.append({
-                    "id": sid,
-                    "name": str(item.get("name") or "").strip(),
-                    "name_cn": str(item.get("name_cn") or "").strip(),
-                    "summary": str(item.get("summary") or "").strip(),
-                    "score": score,
-                })
+                msg = f"Bangumi v0 搜索返回 HTTP {resp.status_code}"
+                logger.warning("%s (%s)", msg, query)
+                if errors is not None:
+                    errors.append(msg)
+            else:
+                for item in (resp.json().get("data") or []):
+                    sid = item.get("id")
+                    if not sid or sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
+                    score = _title_match_score(clean_queries, item)
+                    candidates.append({
+                        "id": sid,
+                        "name": str(item.get("name") or "").strip(),
+                        "name_cn": str(item.get("name_cn") or "").strip(),
+                        "summary": str(item.get("summary") or "").strip(),
+                        "score": score,
+                    })
         except Exception as err:      # noqa: BLE001
-            logger.warning("Bangumi 搜索失败 (%s): %s", query, err)
+            msg = f"Bangumi 搜索连接异常: {type(err).__name__}: {err}"
+            logger.warning("%s (%s)", msg, query)
+            if errors is not None:
+                errors.append(msg)
+
+    # 若 v0 未搜到任何候选，回退 Bangumi 旧版公开搜索接口（部分条目/模糊词兼容性更好）
+    if not candidates:
+        from urllib.parse import quote
+        for query in clean_queries[:2]:
+            try:
+                resp = _HTTP.get(
+                    f"{BGM_LEGACY_SEARCH}/{quote(query, safe='')}",
+                    params={"type": 1, "responseGroup": "small", "max_results": limit},
+                    timeout=timeout,
+                )
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                for item in (payload.get("list") or []):
+                    sid = item.get("id")
+                    if not sid or sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
+                    score = _title_match_score(clean_queries, item)
+                    candidates.append({
+                        "id": sid,
+                        "name": str(item.get("name") or "").strip(),
+                        "name_cn": str(item.get("name_cn") or "").strip(),
+                        "summary": str(item.get("summary") or "").strip(),
+                        "score": score,
+                    })
+            except Exception as err:      # noqa: BLE001
+                logger.debug("Bangumi 旧接口搜索跳过 (%s): %s", query, err)
 
     candidates.sort(key=lambda x: x["score"], reverse=True)
     return candidates[:limit]
 
 
-def fetch_bangumi_glossary(subject_id: int, *, max_characters: int = 16, timeout: float = 8.0) -> List[GlossaryEntry]:
+def fetch_bangumi_glossary(
+    subject_id: int,
+    *,
+    max_characters: int = 16,
+    timeout: float = 10.0,
+    errors: Optional[List[str]] = None,
+) -> List[GlossaryEntry]:
     """拉取指定 Bangumi 条目的角色译名表。"""
     try:
-        resp = requests.get(
-            f"{BGM_API_BASE}/subjects/{int(subject_id)}/characters",
-            headers=BGM_HEADERS,
-            timeout=timeout,
-        )
+        resp = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}/characters", timeout=timeout)
         if resp.status_code != 200:
+            if errors is not None:
+                errors.append(f"Bangumi 角色接口返回 HTTP {resp.status_code}")
             return []
         chars = resp.json()
         if not isinstance(chars, list):
             return []
     except Exception as err:      # noqa: BLE001
-        logger.warning("Bangumi 角色列表获取失败 (%s): %s", subject_id, err)
+        msg = f"Bangumi 角色列表获取失败: {type(err).__name__}: {err}"
+        logger.warning("%s (%s)", msg, subject_id)
+        if errors is not None:
+            errors.append(msg)
         return []
 
     # 优先主角与配角
@@ -525,19 +599,36 @@ def fetch_bangumi_glossary(subject_id: int, *, max_characters: int = 16, timeout
     return entries
 
 
+def _wiki_title_matches(page_title: str, queries: Sequence[str]) -> bool:
+    """防止中文维基模糊搜索命中毫不相干的条目（例如搜『神隐乐园』命中『刺客聂隐娘』）。"""
+    pt = _norm_title(re.sub(r"[（(][^）)]*[）)]", "", page_title or ""))
+    if not pt:
+        return False
+    for q in queries:
+        nq = _norm_title(q)
+        if not nq:
+            continue
+        if nq == pt or nq in pt or pt in nq:
+            return True
+        # 至少有一半以上字符重叠
+        overlap = sum(1 for ch in set(nq) if ch in pt)
+        if len(nq) >= 3 and overlap / len(set(nq)) >= 0.7:
+            return True
+    return False
+
+
 def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tuple[str, str]:
-    """补充查询中文维基百科条目摘要/角色段落（静默容错，不通直接返回空）。"""
+    """补充查询中文维基百科条目摘要/角色段落（带标题相关性校验，不通直接返回空）。"""
     clean_queries = [q.strip() for q in queries if q and q.strip()]
     for query in clean_queries[:2]:
         try:
-            r = requests.get(
+            r = _HTTP.get(
                 WIKI_API_URL,
-                headers=BGM_HEADERS,
                 params={
                     "action": "query",
                     "list": "search",
                     "srsearch": query,
-                    "srlimit": 2,
+                    "srlimit": 3,
                     "format": "json",
                 },
                 timeout=timeout,
@@ -545,19 +636,21 @@ def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tu
             if r.status_code != 200:
                 continue
             hits = (r.json().get("query") or {}).get("search") or []
-            if not hits:
+            matched_title = ""
+            for hit in hits:
+                cand_title = str(hit.get("title") or "")
+                if _wiki_title_matches(cand_title, clean_queries):
+                    matched_title = cand_title
+                    break
+            if not matched_title:
                 continue
-            page_title = hits[0].get("title") or ""
-            if not page_title:
-                continue
-            r2 = requests.get(
+            r2 = _HTTP.get(
                 WIKI_API_URL,
-                headers=BGM_HEADERS,
                 params={
                     "action": "query",
                     "prop": "extracts",
                     "explaintext": 1,
-                    "titles": page_title,
+                    "titles": matched_title,
                     "format": "json",
                 },
                 timeout=timeout,
@@ -569,11 +662,10 @@ def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tu
                 extract = str(page.get("extract") or "").strip()
                 if not extract:
                     continue
-                # 优先截取「登场人物 / 角色」章节 + 开头简介
                 intro = extract[:700]
                 m = re.search(r"==\s*(?:登场人物|登場人物|主要角色|角色介绍|角色|人物)\s*==", extract)
                 char_sec = extract[m.start():m.start() + 2400] if m else extract[700:2200]
-                return page_title, f"{intro}\n\n{char_sec}".strip()
+                return matched_title, f"{intro}\n\n{char_sec}".strip()
         except Exception as err:      # noqa: BLE001
             logger.debug("中文维基查询跳过 (%s): %s", query, err)
     return "", ""
@@ -632,6 +724,64 @@ def align_terms_with_web_context_via_llm(
     return results
 
 
+def search_terms_via_dedicated_llm(
+    *,
+    title_jp: str,
+    title_zh: str,
+    title_romaji: str,
+    auto_entries: Sequence[GlossaryEntry],
+    existing_web_or_manual: Sequence[GlossaryEntry],
+    web_context: str = "",
+    llm_call: Callable[[str, str], str],
+) -> List[GlossaryEntry]:
+    """调用用户配置的术语专用（支持联网搜索的）API 检索漫画官方/台版标准译名。"""
+    title_parts = []
+    if title_jp:
+        title_parts.append(f"日文原名：{title_jp}")
+    if title_zh:
+        title_parts.append(f"中文名：{title_zh}")
+    if title_romaji:
+        title_parts.append(f"罗马音：{title_romaji}")
+    if not title_parts:
+        return []
+
+    already_block = ""
+    if existing_web_or_manual:
+        already_lines = [f"- {e.src} → {e.dst}" for e in existing_web_or_manual if e.src]
+        if already_lines:
+            already_block = "\n\n以下条目此前已校验完成，请勿重复输出：\n" + "\n".join(already_lines[:50])
+
+    auto_block = ""
+    if auto_entries:
+        auto_lines = [f"- {e.src}（当前暂译：{e.dst}）" for e in auto_entries if e.src]
+        if auto_lines:
+            auto_block = "\n\n以下是在阅读中自动追加、急需联网校准为官方/台版译名的日文词条：\n" + "\n".join(auto_lines[:40])
+
+    ref_block = f"\n\n已查到的参考简介：\n{web_context[:1800]}" if web_context.strip() else ""
+
+    system_prompt = (
+        "你是日本漫画官方/台版译名检索助手。请利用你的联网搜索能力，检索该日本漫画的主要角色与专有名词的标准中文译名（优先官方/台版/Bangumi 常用译名）。\n"
+        "严格要求：\n"
+        "1. 必须先核实作品一致（切勿混淆同名或不同作品），如果网上找不到确切资料宁可返回 []，严禁凭空编造人名；\n"
+        "2. 每条必须同时包含精确的日文原名 `src` 和中文译名 `dst`；\n"
+        "3. `note` 控制在 12 字以内，只写性别/角色定位/极简称呼（如「女，主角」「男，前辈」）；\n"
+        "4. 若有不同版本译名（如陆版/台版差异），可放在 `aliases` 字符串数组中；\n"
+        "5. 只输出 JSON 数组：[{\"src\":\"日文原文\",\"dst\":\"中文译名\",\"note\":\"简注\",\"aliases\":[]}]。"
+    )
+    user_prompt = "目标漫画：\n" + "\n".join(title_parts) + ref_block + already_block + auto_block
+    raw = llm_call(system_prompt, user_prompt)
+    results: List[GlossaryEntry] = []
+    for item in _parse_json_array_from_llm(raw):
+        src = str(item.get("src") or "").strip()
+        dst = str(item.get("dst") or "").strip()
+        note = str(item.get("note") or "").strip()[:24]
+        raw_aliases = item.get("aliases") or []
+        aliases = [str(a).strip() for a in raw_aliases if str(a).strip()] if isinstance(raw_aliases, list) else []
+        if src and dst and len(src) <= 30 and len(dst) <= 30:
+            results.append(GlossaryEntry(src=src, dst=dst, note=note, source="web", aliases=aliases))
+    return results
+
+
 def lookup_web_glossary(
     *,
     title_jp: str = "",
@@ -641,16 +791,18 @@ def lookup_web_glossary(
     subject_id: Optional[int] = None,
     skip_updated: bool = True,
     llm_call: Optional[Callable[[str, str], str]] = None,
+    dedicated_search_llm: bool = False,
 ) -> Dict[str, Any]:
-    """详情页主动触发的联网查译名：Bangumi 优先 + 维基补充 +（可选）基于资料校准新增 auto 词条。"""
+    """详情页主动触发的联网查译名：Bangumi 优先 + 维基补充 +（可选）术语专用搜索 API 检索与校准。"""
     existing_store = parse_glossary(existing)
     queries = [q for q in (title_jp, title_zh, title_romaji) if q and q.strip()]
+    errors: List[str] = []
 
     candidates: List[Dict[str, Any]] = []
     chosen: Optional[Dict[str, Any]] = None
     if subject_id:
         try:
-            r = requests.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}", headers=BGM_HEADERS, timeout=8.0)
+            r = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}", timeout=10.0)
             if r.status_code == 200:
                 s = r.json()
                 chosen = {
@@ -661,23 +813,28 @@ def lookup_web_glossary(
                     "score": 1.0,
                 }
                 candidates = [chosen]
+            else:
+                errors.append(f"Bangumi 条目接口返回 HTTP {r.status_code}")
         except Exception as err:      # noqa: BLE001
-            logger.warning("读取指定 Bangumi 条目失败: %s", err)
+            msg = f"读取指定 Bangumi 条目失败: {type(err).__name__}: {err}"
+            logger.warning(msg)
+            errors.append(msg)
     else:
-        candidates = search_bangumi_subjects(queries)
+        candidates = search_bangumi_subjects(queries, errors=errors)
         if candidates and candidates[0]["score"] >= 0.55:
             chosen = candidates[0]
 
     web_entries: List[GlossaryEntry] = []
     sources_used: List[str] = []
     if chosen and chosen.get("id"):
-        bgm_entries = fetch_bangumi_glossary(int(chosen["id"]))
+        bgm_entries = fetch_bangumi_glossary(int(chosen["id"]), errors=errors)
         if bgm_entries:
             web_entries.extend(bgm_entries)
             sources_used.append(f"Bangumi（{chosen['name_cn'] or chosen['name']}）")
 
-    # 仅在 Bangumi 没查到角色，或存在待校准的 auto 条目时，补充查中文维基 + 资料内对齐
+    # 仅在 Bangumi 没查到角色，或存在待校准的 auto 条目时，补充查中文维基
     auto_pending = [e for e in existing_store.entries if e.source == "auto"]
+    already_locked = [e for e in existing_store.entries if e.source in ("manual", "web")]
     wiki_title = ""
     wiki_excerpt = ""
     if not web_entries or auto_pending:
@@ -698,21 +855,44 @@ def lookup_web_glossary(
     if wiki_excerpt:
         web_context_parts.append(f"中文维基条目（{wiki_title}）：\n{wiki_excerpt}")
 
-    if llm_call is not None and web_context_parts and (not web_entries or auto_pending):
-        try:
-            aligned = align_terms_with_web_context_via_llm(
-                "\n\n".join(web_context_parts),
-                auto_pending,
-                llm_call=llm_call,
-            )
-            # Bangumi 直出的角色表优先级更高，LLM 基于资料抽取的仅作补充与 auto 校准
-            seen_web = {_norm_key(e.src) for e in web_entries}
-            for item in aligned:
-                if _norm_key(item.src) not in seen_web:
-                    web_entries.append(item)
-                    seen_web.add(_norm_key(item.src))
-        except Exception as err:      # noqa: BLE001
-            logger.warning("联网资料对齐阶段跳过: %s", err)
+    if llm_call is not None:
+        if dedicated_search_llm:
+            # 用户启用了专门的联网搜索术语 API：即使 Bangumi 没查到也能直接联网检索并校准新增条目
+            try:
+                searched = search_terms_via_dedicated_llm(
+                    title_jp=(chosen.get("name") if chosen else "") or title_jp,
+                    title_zh=(chosen.get("name_cn") if chosen else "") or title_zh,
+                    title_romaji=title_romaji,
+                    auto_entries=auto_pending,
+                    existing_web_or_manual=already_locked if skip_updated else [],
+                    web_context="\n\n".join(web_context_parts),
+                    llm_call=llm_call,
+                )
+                if searched:
+                    sources_used.append("专用联网术语API")
+                    seen_web = {_norm_key(e.src) for e in web_entries}
+                    for item in searched:
+                        if _norm_key(item.src) not in seen_web:
+                            web_entries.append(item)
+                            seen_web.add(_norm_key(item.src))
+            except Exception as err:      # noqa: BLE001
+                msg = f"专用术语 API 调用失败: {type(err).__name__}: {err}"
+                logger.warning(msg)
+                errors.append(msg)
+        elif web_context_parts and (not web_entries or auto_pending):
+            try:
+                aligned = align_terms_with_web_context_via_llm(
+                    "\n\n".join(web_context_parts),
+                    auto_pending,
+                    llm_call=llm_call,
+                )
+                seen_web = {_norm_key(e.src) for e in web_entries}
+                for item in aligned:
+                    if _norm_key(item.src) not in seen_web:
+                        web_entries.append(item)
+                        seen_web.add(_norm_key(item.src))
+            except Exception as err:      # noqa: BLE001
+                logger.warning("联网资料对齐阶段跳过: %s", err)
 
     merged, stats = merge_glossary_entries(
         existing_store, web_entries, mode="web_sync", skip_updated=skip_updated
@@ -730,6 +910,7 @@ def lookup_web_glossary(
         "candidates": candidates,
         "web_entries": web_entries,
         "sources_used": sources_used,
+        "errors": errors,
     }
 
 

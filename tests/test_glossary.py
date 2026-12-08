@@ -134,6 +134,41 @@ def test_align_terms_with_web_context_via_llm_grounds_in_web_text():
     assert len(res) == 1 and res[0].dst == "欣梅尔" and res[0].source == "web"
 
 
+def test_wiki_title_matches_rejects_unrelated_articles():
+    from core.saber.glossary import _wiki_title_matches
+
+    assert _wiki_title_matches("刺客聶隱娘", ["神隐乐园", "Kamigakushi no Rakuen"]) is False
+    assert _wiki_title_matches("神隐的乐园", ["神隐乐园"]) is True
+    assert _wiki_title_matches("葬送的芙莉莲 (漫画)", ["葬送的芙莉莲"]) is True
+
+
+def test_search_terms_via_dedicated_llm_parses_aliases_and_passes_auto_terms():
+    from core.saber.glossary import search_terms_via_dedicated_llm
+
+    captured = {}
+
+    def fake_llm(sys_p, user_p):
+        captured["sys"] = sys_p
+        captured["user"] = user_p
+        return (
+            '[{"src":"黒戸日向","dst":"黑户日向","note":"男，主角","aliases":["台版:黑户日向"]},'
+            '{"src":"鎌ヶ谷桃香","dst":"镰谷桃香","note":"女，直爽","aliases":[]}]'
+        )
+
+    res = search_terms_via_dedicated_llm(
+        title_jp="神隠しの楽園",
+        title_zh="神隐乐园",
+        title_romaji="Kamigakushi no Rakuen",
+        auto_entries=[GlossaryEntry(src="黒戸", dst="黑门", source="auto")],
+        existing_web_or_manual=[GlossaryEntry(src="白井下月", dst="白井下月", source="web")],
+        llm_call=fake_llm,
+    )
+    assert "白井下月 → 白井下月" in captured["user"], "已校验条目应提示跳过"
+    assert "黒戸（当前暂译：黑门）" in captured["user"], "新增 auto 词条应送去校准"
+    assert len(res) == 2
+    assert res[0].dst == "黑户日向" and res[0].aliases == ["台版:黑户日向"]
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

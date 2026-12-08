@@ -730,27 +730,67 @@ def test_connection(model_provider, api_key=None, model_name=None, base_url=None
         return False, str(e)
 
 
-def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: float = 45.0) -> str:
-    """复用当前配置的翻译模型执行一次轻量术语提取/对齐请求（遵守 RPM 限流）。"""
+def is_dedicated_glossary_search_enabled() -> bool:
+    """是否已启用支持联网搜索的独立术语表专用 API。"""
     from .config import config as saber_config
 
-    provider = saber_config.model_provider
-    spec = registry.get(provider)
+    if not saber_config.glossary_api_enabled or not saber_config.glossary_web_search:
+        return False
+    provider = saber_config.glossary_provider
+    spec = provider_registry.get(provider)
     if spec is None:
-        return ""
-    api_key = (saber_config.api_key or "").strip()
-    if spec.capabilities.needs_api_key and not api_key:
-        return ""
+        return False
+    if spec.capabilities.needs_api_key and not (saber_config.glossary_api_key or "").strip():
+        return False
+    if provider == "custom" and not (saber_config.glossary_base_url or "").strip():
+        return False
+    return bool((saber_config.glossary_model_name or "").strip())
+
+
+def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: float = 60.0) -> str:
+    """执行一次术语提取/联网查译名请求：若启用了独立术语 API 则优先使用（不占用主翻译 RPM），否则沿用主翻译 API。"""
+    from .config import config as saber_config
+
+    use_dedicated = False
+    if saber_config.glossary_api_enabled:
+        g_provider = saber_config.glossary_provider
+        g_spec = provider_registry.get(g_provider)
+        g_key = (saber_config.glossary_api_key or "").strip()
+        g_url = (saber_config.glossary_base_url or "").strip()
+        g_model = (saber_config.glossary_model_name or "").strip()
+        if (g_spec is not None and g_model
+                and (not g_spec.capabilities.needs_api_key or g_key)
+                and (g_provider != "custom" or g_url)):
+            use_dedicated = True
+
+    if use_dedicated:
+        provider = saber_config.glossary_provider
+        api_key = (saber_config.glossary_api_key or "").strip()
+        model_name = saber_config.glossary_model_name.strip()
+        base_url = saber_config.glossary_base_url
+        rpm_limit = 0   # 独立术语 API 不挤占主翻译 10 RPM 窗口
+    else:
+        provider = saber_config.model_provider
+        spec = provider_registry.get(provider)
+        if spec is None:
+            return ""
+        api_key = (saber_config.api_key or "").strip()
+        if spec.capabilities.needs_api_key and not api_key:
+            return ""
+        model_name = saber_config.model_name
+        base_url = saber_config.base_url
+        rpm_limit = saber_config.rpm_limit
+
     raw = translate_single_text(
         user_prompt,
         target_language="zh",
         model_provider=provider,
         api_key=api_key,
-        model_name=saber_config.model_name,
+        model_name=model_name,
         prompt_content=system_prompt,
         use_json_format=False,
-        custom_base_url=saber_config.base_url,
-        rpm_limit_translation=saber_config.rpm_limit,
+        custom_base_url=base_url,
+        rpm_limit_translation=rpm_limit,
         max_retries=1,
         timeout=timeout,
     )
