@@ -86,7 +86,7 @@ class DetectStage:
 
 
 class OcrStage:
-    """逐气泡 OCR。"""
+    """批量气泡 OCR（若引擎支持 recognize_batch 则整页批处理，否则退回逐条识别）。"""
 
     name = "ocr"
     hook_before = ""
@@ -96,16 +96,27 @@ class OcrStage:
         self.ocr = ocr
 
     def run(self, ctx: PageContext, plan: StagePlan) -> PageContext:
-        for index, block in enumerate(ctx.blocks):
+        valid_blocks = []
+        crops = []
+        for block in ctx.blocks:
             x1, y1, x2, y2 = block.xyxy
             if x2 <= x1 or y2 <= y1:
                 block.original_text = ""
+                block.text = ""
                 continue
-            crop = ctx.image.crop((x1, y1, x2, y2))
-            text = self.ocr.recognize(crop)
-            block.original_text = text
-            block.text = text      # 兼容旧字段
-            logger.debug("Bubble %d OCR: %s", index, text)
+            valid_blocks.append(block)
+            crops.append(ctx.image.crop((x1, y1, x2, y2)))
+
+        if crops:
+            if hasattr(self.ocr, "recognize_batch"):
+                texts = self.ocr.recognize_batch(crops)
+            else:
+                texts = [self.ocr.recognize(crop) for crop in crops]
+            for index, (block, text) in enumerate(zip(valid_blocks, texts)):
+                block.original_text = text
+                block.text = text      # 兼容旧字段
+                logger.debug("Bubble %d OCR: %s", index, text)
+
         ctx.ocr = [getattr(block, "original_text", "") for block in ctx.blocks]
         return ctx
 

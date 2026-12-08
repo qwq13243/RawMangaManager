@@ -105,10 +105,14 @@ class SaberDetector:
         batch = torch.from_numpy(batch).to(self.device)
         
         # 4. Inference
-        with torch.no_grad():
-            db_out, mask_out = self.model(batch)
-            db_out = db_out.sigmoid().cpu().numpy()
-            mask_out = mask_out.cpu().numpy()
+        with torch.inference_mode():
+            if str(self.device).startswith('cuda'):
+                with torch.amp.autocast('cuda', dtype=torch.float16):
+                    db_out, mask_out = self.model(batch)
+            else:
+                db_out, mask_out = self.model(batch)
+            db_out = db_out.float().sigmoid().cpu().numpy()
+            mask_out = mask_out.float().cpu().numpy()
             
         # 5. Postprocess
         mask_squeezed = mask_out[0, 0, :, :]

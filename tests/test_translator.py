@@ -202,7 +202,7 @@ def test_openai_compat_adapter_round_trip():
     _path, payload, headers = _last_hit("/chat/completions")
     assert payload["model"] == "m-1"
     assert payload["messages"][0]["content"] == "译成中文"
-    assert headers.get("Authorization") == "Bearer k"
+    assert {k.lower(): v for k, v in headers.items()}.get("authorization") == "Bearer k"
 
 
 def test_healthcheck_reports_failure_without_raising():

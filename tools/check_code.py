@@ -23,7 +23,8 @@ from typing import List
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-SKIP_DIRS = {"__pycache__", "models", "debug", "covers", ".git", "ms-playwright", "backups", "dist", "build"}
+SKIP_DIRS = {"__pycache__", "models", "debug", "covers", ".git", "ms-playwright", "backups", "dist", "build",
+             ".venv", ".venv_rocm", "venv", ".tmp_tests", "tmp_check"}
 UI_FORBIDDEN_IMPORTS = {"requests", "urllib3", "bs4", "PIL", "torch", "transformers", "sqlite3", "gdown", "cv2"}
 HARDCODED_SOURCE_RE = re.compile(r'["\'](klmanga|nicomanga|rawkuma)["\']')
 # 这些地方允许出现站点名：注册表本身、需要做 URL 归一化的数据层、以及测试/工具
