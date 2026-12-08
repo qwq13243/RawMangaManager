@@ -176,10 +176,50 @@ def test_full_page_runs_every_stage_and_fills_stats():
     finally:
         _restore(original)
 
-    assert CALLS == ["detect", "ocr", "translate", "inpaint", "render"], f"实际顺序 {CALLS}"
+    assert CALLS[:2] == ["detect", "ocr"] and CALLS[4:] == ["render"], f"实际顺序 {CALLS}"
+    assert set(CALLS[2:4]) == {"translate", "inpaint"}, f"translate 与 inpaint 应并发完成：{CALLS}"
     assert stats["bubbles"] == 1 and stats["failed_bubbles"] == 0 and stats["translated_ok"] == 1
     assert hooks == ["after_translate"], "注册的钩子要被调用"
     assert os.path.exists(target)
+
+
+def test_ocr_stage_uses_batch_recognition_when_available():
+    batch_calls = []
+
+    class _BatchOcr:
+        def recognize_batch(self, crops):
+            batch_calls.append(len(crops))
+            return [f"原文{i}" for i in range(len(crops))]
+
+    blocks = [_Block((0, 0, 10, 10)), _Block((12, 0, 22, 10)), _Block((24, 0, 34, 10))]
+    ctx = PageContext(image=Image.new("RGB", (40, 20), (255, 255, 255)), blocks=blocks)
+    stages_impl.OcrStage(_BatchOcr()).run(ctx, StagePlan())
+    assert batch_calls == [3], f"应一次性批量识别 3 个气泡，实际调用：{batch_calls}"
+    assert [b.original_text for b in blocks] == ["原文0", "原文1", "原文2"]
+
+
+def test_translate_and_mask_run_in_parallel():
+    import time as _time
+
+    def slow_translate(ctx, plan):
+        _time.sleep(0.15)
+        ctx.cache["t_done"] = True
+        return ctx
+
+    def slow_mask(ctx, plan):
+        _time.sleep(0.15)
+        ctx.cache["m_done"] = True
+        return ctx
+
+    runner = PipelineRunner([
+        FunctionStage("translate", slow_translate),
+        FunctionStage("mask", slow_mask),
+    ])
+    t0 = _time.perf_counter()
+    ctx = runner.run_page(PageContext(), StagePlan())
+    elapsed = _time.perf_counter() - t0
+    assert ctx.ok and ctx.cache.get("t_done") and ctx.cache.get("m_done")
+    assert elapsed < 0.27, f"translate 与 mask 应并行重叠执行，实际耗时 {elapsed:.3f}s"
 
 
 def test_failed_translation_keeps_original_and_counts():

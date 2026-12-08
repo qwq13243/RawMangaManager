@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, runtime_checkable
 
@@ -188,24 +189,85 @@ class PipelineRunner:
                 logger.warning("hook %s(%s) 执行失败", hook.name, event, exc_info=True)
 
     # ---------- 执行 ----------
+    def _run_one(self, stage: Stage, ctx: PageContext, plan: StagePlan) -> PageContext:
+        name = getattr(stage, "name", stage.__class__.__name__)
+        before = getattr(stage, "hook_before", "")
+        after = getattr(stage, "hook_after", "")
+        if before:
+            self._fire(before, ctx, plan)
+        try:
+            ctx = stage.run(ctx, plan) or ctx
+        except Exception as error:      # noqa: BLE001  失败信息要能传到 UI/清单里
+            logger.error("stage %s 失败: %s", name, error, exc_info=True)
+            ctx.stats[f"{name}_error"] = f"{type(error).__name__}: {error}"
+            return ctx.fail(f"{name} 失败: {error}")
+        if after:
+            self._fire(after, ctx, plan)
+        return ctx
+
     def run_page(self, ctx: PageContext, plan: StagePlan) -> PageContext:
-        for stage in self.stages:
+        idx = 0
+        total = len(self.stages)
+        while idx < total:
+            stage = self.stages[idx]
             name = getattr(stage, "name", stage.__class__.__name__)
             if not plan.enables(name):
                 logger.debug("跳过 stage %s（plan 未启用）", name)
+                idx += 1
                 continue
-            before = getattr(stage, "hook_before", "")
-            after = getattr(stage, "hook_after", "")
-            if before:
-                self._fire(before, ctx, plan)
-            try:
-                ctx = stage.run(ctx, plan) or ctx
-            except Exception as error:      # noqa: BLE001  失败信息要能传到 UI/清单里
-                logger.error("stage %s 失败: %s", name, error, exc_info=True)
-                ctx.stats[f"{name}_error"] = f"{type(error).__name__}: {error}"
-                return ctx.fail(f"{name} 失败: {error}")
-            if after:
-                self._fire(after, ctx, plan)
+
+            # TranslateStage（网络等待）与 MaskStage（GPU/CPU 消字）无数据依赖，并发重叠执行
+            if (name == "translate" and idx + 1 < total and not ctx.cache.get("no_bubbles")
+                    and getattr(self.stages[idx + 1], "name", "") == "mask"
+                    and plan.enables("mask")):
+                mask_stage = self.stages[idx + 1]
+                before_trans = getattr(stage, "hook_before", "")
+                before_mask = getattr(mask_stage, "hook_before", "")
+                if before_trans:
+                    self._fire(before_trans, ctx, plan)
+                if before_mask:
+                    self._fire(before_mask, ctx, plan)
+
+                mask_error = None
+                trans_error = None
+
+                def _run_mask():
+                    mask_stage.run(ctx, plan)
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    mask_future = pool.submit(_run_mask)
+                    try:
+                        stage.run(ctx, plan)
+                    except Exception as error:      # noqa: BLE001
+                        trans_error = error
+                    try:
+                        mask_future.result()
+                    except Exception as error:      # noqa: BLE001
+                        mask_error = error
+
+                if trans_error is not None:
+                    logger.error("stage translate 失败: %s", trans_error, exc_info=True)
+                    ctx.stats["translate_error"] = f"{type(trans_error).__name__}: {trans_error}"
+                    return ctx.fail(f"translate 失败: {trans_error}")
+                if mask_error is not None:
+                    logger.error("stage mask 失败: %s", mask_error, exc_info=True)
+                    ctx.stats["mask_error"] = f"{type(mask_error).__name__}: {mask_error}"
+                    return ctx.fail(f"mask 失败: {mask_error}")
+
+                after_trans = getattr(stage, "hook_after", "")
+                after_mask = getattr(mask_stage, "hook_after", "")
+                if after_trans:
+                    self._fire(after_trans, ctx, plan)
+                if after_mask:
+                    self._fire(after_mask, ctx, plan)
+                idx += 2
+                continue
+
+            ctx = self._run_one(stage, ctx, plan)
+            if not ctx.ok:
+                return ctx
+            idx += 1
+
         ctx.stats.setdefault("stages", self.stage_names())
         return ctx
 
