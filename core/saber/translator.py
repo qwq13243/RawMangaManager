@@ -813,6 +813,10 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: floa
         proxy = saber_config.glossary_proxy
     else:
         provider = saber_config.model_provider
+        # index_translate / caiyun / sakura 为纯翻译专用模型，不适合执行 JSON 术语提取
+        if provider in ("index_translate", "caiyun", "sakura"):
+            logger.info("当前主翻译服务商 (%s) 为纯翻译专用模型，跳过静默术语提取（可在「设置 → 术语表专用 API」配置通用模型）", provider)
+            return ""
         spec = provider_registry.get(provider)
         if spec is None:
             return ""
