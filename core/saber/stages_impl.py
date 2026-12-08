@@ -199,6 +199,11 @@ class TranslateStage:
             ctx.stats["bubbles"] = len(texts_to_translate)
             ctx.stats["failed_bubbles"] = failed_bubbles
             ctx.stats["translated_ok"] = len(texts_to_translate) - failed_bubbles
+            ctx.stats["dialogue_pairs"] = [
+                (getattr(b, "original_text", "") or "", getattr(b, "translated_text", "") or "")
+                for b in blocks_to_translate
+                if getattr(b, "translation_successful", False)
+            ]
         except Exception as error:      # noqa: BLE001
             logger.error("Batch translation failed: %s", error)
             for block in blocks_to_translate:

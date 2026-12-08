@@ -1,0 +1,796 @@
+"""结构化术语表与联网译名校准引擎。
+
+功能：
+1. 向下兼容旧纯文本术语表，同时支持结构化 JSON 存储（存在现有 `manga.glossary` 列中，不改库结构）；
+2. 三级来源优先级：`manual`（用户手改/锁定）> `web`（联网精确校验）> `auto`（每话真实 OCR 静默追加）；
+3. 联网查译名：优先 Bangumi API（精确日文原名匹配 + 角色日文/中文/别名/性别），
+   必要时辅以中文维基百科角色段 + 基于联网资料的 LLM 对齐（绝不无锚点瞎编）；
+4. 每话翻完静默增量提取：仅基于本话真实 (OCR原文, 译文)，不走网络搜索，只追加新词，永不覆盖已有条目；
+5. 统一渲染为翻译 Prompt：硬锁「日文→中文 + 性别/称呼」，软参考极简口吻，不限制模型正常翻译发挥。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import requests
+
+logger = logging.getLogger("SaberGlossary")
+
+BGM_API_BASE = "https://api.bgm.tv/v0"
+BGM_HEADERS = {
+    "User-Agent": "RawMangaManager/1.0 (glossary-lookup)",
+    "Accept": "application/json",
+}
+WIKI_API_URL = "https://zh.wikipedia.org/w/api.php"
+
+SOURCE_LABELS = {
+    "manual": "手动",
+    "web": "联网",
+    "auto": "自动",
+}
+
+_PAIR_SPLIT_RE = re.compile(r"\s*(?:=>|->|→|=|:|：)\s*")
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_WS_RE = re.compile(r"[\s\u3000]+")
+_PUNCT_RE = re.compile(r"[^\w\u3040-\u30ff\u3400-\u9fff]+")
+
+
+@dataclass
+class GlossaryEntry:
+    src: str
+    dst: str
+    note: str = ""
+    source: str = "manual"      # manual | web | auto
+    aliases: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {
+            "src": self.src.strip(),
+            "dst": self.dst.strip(),
+            "note": self.note.strip(),
+            "source": self.source if self.source in SOURCE_LABELS else "manual",
+        }
+        clean_aliases = [a.strip() for a in (self.aliases or []) if a and a.strip() and a.strip() != data["dst"]]
+        if clean_aliases:
+            data["aliases"] = list(dict.fromkeys(clean_aliases))
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> Optional["GlossaryEntry"]:
+        if not isinstance(raw, dict):
+            return None
+        src = str(raw.get("src") or "").strip()
+        dst = str(raw.get("dst") or "").strip()
+        if not src and not dst:
+            return None
+        note = str(raw.get("note") or "").strip()
+        source = str(raw.get("source") or "manual").strip().lower()
+        if source not in SOURCE_LABELS:
+            source = "manual"
+        raw_aliases = raw.get("aliases") or []
+        aliases = [str(a).strip() for a in raw_aliases if str(a).strip()] if isinstance(raw_aliases, list) else []
+        return cls(src=src, dst=dst, note=note, source=source, aliases=aliases)
+
+
+@dataclass
+class GlossaryStore:
+    entries: List[GlossaryEntry] = field(default_factory=list)
+    web_subject: Optional[Dict[str, Any]] = None
+
+
+def _norm_key(text: str) -> str:
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKC", text).strip().lower()
+    return _WS_RE.sub("", s)
+
+
+def _norm_title(text: str) -> str:
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKC", text).strip().lower()
+    return _PUNCT_RE.sub("", s)
+
+
+def parse_glossary(raw: Any) -> GlossaryStore:
+    """解析术语表：支持结构化 JSON，也完全兼容历史纯文本格式。"""
+    if isinstance(raw, GlossaryStore):
+        return GlossaryStore(
+            entries=[GlossaryEntry(e.src, e.dst, e.note, e.source, list(e.aliases)) for e in raw.entries],
+            web_subject=dict(raw.web_subject) if isinstance(raw.web_subject, dict) else None,
+        )
+    text = str(raw or "").strip()
+    if not text:
+        return GlossaryStore()
+
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and isinstance(payload.get("entries"), list):
+                entries: List[GlossaryEntry] = []
+                for item in payload["entries"]:
+                    entry = GlossaryEntry.from_dict(item)
+                    if entry is not None:
+                        entries.append(entry)
+                subject = payload.get("web_subject")
+                return GlossaryStore(
+                    entries=entries,
+                    web_subject=subject if isinstance(subject, dict) else None,
+                )
+        except (ValueError, TypeError):
+            pass
+
+    # 兼容历史纯文本：每行一条，支持 "原文=译文" / "原文→译文" / 纯中文词
+    entries = []
+    seen = set()
+    for line in text.splitlines():
+        line = line.strip().lstrip("-•*").strip()
+        if not line or line.startswith("#"):
+            continue
+        note = ""
+        # 可选提取行尾括号备注
+        note_m = re.search(r"[（(]([^（）()]{1,40})[）)]\s*$", line)
+        if note_m:
+            note = note_m.group(1).strip()
+            line = line[:note_m.start()].strip()
+        parts = _PAIR_SPLIT_RE.split(line, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            src, dst = parts[0].strip(), parts[1].strip()
+        else:
+            src, dst = "", line
+        key = (_norm_key(src), _norm_key(dst))
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(GlossaryEntry(src=src, dst=dst, note=note, source="manual"))
+    return GlossaryStore(entries=entries)
+
+
+def serialize_glossary(store: GlossaryStore) -> str:
+    """序列化为紧凑 JSON；无条目且无关联作品时返回空串。"""
+    clean_entries = []
+    for entry in store.entries:
+        d = entry.to_dict()
+        if d["src"] or d["dst"]:
+            clean_entries.append(d)
+    if not clean_entries and not store.web_subject:
+        return ""
+    payload: Dict[str, Any] = {"version": 1, "entries": clean_entries}
+    if store.web_subject:
+        payload["web_subject"] = store.web_subject
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def format_glossary_for_prompt(raw_or_store: Any, max_entries: int = 80) -> str:
+    """将术语表渲染为高命中率、不限制发挥的 Prompt 块。"""
+    store = parse_glossary(raw_or_store)
+    if not store.entries:
+        return ""
+
+    # 手动 > 联网 > 自动 排序展示，避免超长
+    rank = {"manual": 0, "web": 1, "auto": 2}
+    ordered = sorted(store.entries, key=lambda e: rank.get(e.source, 3))[:max_entries]
+
+    lines = []
+    has_notes = False
+    for entry in ordered:
+        note = entry.note.strip()
+        if note:
+            has_notes = True
+        suffix = f"（{note}）" if note else ""
+        if entry.src and entry.dst:
+            lines.append(f"- {entry.src} → {entry.dst}{suffix}")
+        elif entry.dst:
+            lines.append(f"- {entry.dst}{suffix}")
+
+    if not lines:
+        return ""
+
+    header = "以下是本漫画的专有名词与角色术语表（涉及以下人名或专有名词时，请严格采用指定中文译名）："
+    body = "\n".join(lines)
+    if has_notes:
+        footer = (
+            "\n注意：括号内的性别、称呼与简短口吻备忘仅用于在日文语境模糊时避免错译性别或称呼漂移；"
+            "实际翻译仍须忠于当前气泡的日文原语气，切勿生硬套用口癖或强行夸张情绪。"
+        )
+    else:
+        footer = "\n请确保同一人物与专有名词在全篇译名保持一致。"
+    return f"{header}\n{body}{footer}"
+
+
+def _entry_key(entry: GlossaryEntry) -> str:
+    return _norm_key(entry.src) or f"dst:{_norm_key(entry.dst)}"
+
+
+def _split_jp_name_tokens(name: str) -> List[str]:
+    """拆分日文姓名（如 '黒戸 桃香' -> ['黒戸', '桃香']），用于校准单话只出现姓或名的 auto 条目。"""
+    parts = [p.strip() for p in re.split(r"[\s\u3000・･/／]+", name or "") if len(p.strip()) >= 2]
+    return parts if len(parts) >= 2 else []
+
+
+def _match_auto_entry_to_web(auto_entry: GlossaryEntry, web_entries: Sequence[GlossaryEntry]) -> Optional[GlossaryEntry]:
+    """尝试把一条 auto 新增术语与联网角色表匹配（精确 src 匹配优先，其次姓名片段唯一匹配）。"""
+    auto_src = _norm_key(auto_entry.src)
+    if not auto_src:
+        return None
+    for w in web_entries:
+        if _norm_key(w.src) == auto_src:
+            return w
+
+    # 若 auto 条目只有姓或名（>=2 字），检查是否唯一命中某个联网全名的姓/名分段
+    if len(auto_src) >= 2:
+        token_hits = []
+        for w in web_entries:
+            tokens = [_norm_key(t) for t in _split_jp_name_tokens(w.src)]
+            if auto_src in tokens:
+                token_hits.append((w, tokens.index(auto_src)))
+        if len(token_hits) == 1:
+            w, tok_idx = token_hits[0]
+            dst_parts = [p.strip() for p in re.split(r"[\s\u3000・･]+", w.dst or "") if p.strip()]
+            # 若中文译名也有对应分段（如 "黑户 桃香"），取对应分段；否则仅保留原译名但补全备注
+            if len(dst_parts) >= 2 and tok_idx < len(dst_parts):
+                return GlossaryEntry(
+                    src=auto_entry.src,
+                    dst=dst_parts[tok_idx],
+                    note=w.note or auto_entry.note,
+                    source="web",
+                    aliases=list(w.aliases),
+                )
+    return None
+
+
+def merge_glossary_entries(
+    existing: GlossaryStore,
+    incoming: Sequence[GlossaryEntry],
+    *,
+    mode: str = "auto_append",
+    skip_updated: bool = True,
+) -> Tuple[GlossaryStore, Dict[str, List[str]]]:
+    """按优先级合并术语表。
+
+    mode:
+      - "auto_append": 每话翻完静默增量追加，只加不存在的新词，永不改已有词条；
+      - "web_sync":    详情页联网更新：
+          * `manual` 永远保护不被覆盖；
+          * `skip_updated=True`（默认）：跳过已有 `web`（之前更新过的）和 `manual`，
+            仅校准未联网的 `auto` 新增条目 + 追加联网新发现条目；
+          * `skip_updated=False`：允许刷新旧 `web` 与 `auto` 条目（`manual` 仍保护）。
+    """
+    merged = parse_glossary(existing)
+    by_key: Dict[str, int] = {}
+    for idx, entry in enumerate(merged.entries):
+        by_key[_entry_key(entry)] = idx
+
+    stats: Dict[str, List[str]] = {"added": [], "calibrated": [], "skipped": []}
+
+    if mode == "auto_append":
+        for item in incoming:
+            src = item.src.strip()
+            dst = item.dst.strip()
+            if not src or not dst:
+                continue
+            key = _norm_key(src)
+            if key in by_key:
+                stats["skipped"].append(src)
+                continue
+            new_entry = GlossaryEntry(src=src, dst=dst, note=item.note.strip(), source="auto")
+            by_key[key] = len(merged.entries)
+            merged.entries.append(new_entry)
+            stats["added"].append(f"{src} → {dst}")
+        return merged, stats
+
+    # mode == "web_sync"
+    # 1. 先处理已有 auto 条目的姓名分段/精确校准
+    handled_incoming_keys = set()
+    for idx, cur in enumerate(merged.entries):
+        if cur.source == "manual":
+            continue
+        if cur.source == "web" and skip_updated:
+            continue
+        matched = _match_auto_entry_to_web(cur, incoming)
+        if matched is None:
+            continue
+        handled_incoming_keys.add(_entry_key(matched))
+        new_dst = matched.dst.strip() or cur.dst
+        new_note = matched.note.strip() or cur.note
+        new_aliases = list(dict.fromkeys([*matched.aliases, *cur.aliases]))
+        changed = (new_dst != cur.dst) or (new_note != cur.note) or (cur.source != "web")
+        merged.entries[idx] = GlossaryEntry(
+            src=cur.src,
+            dst=new_dst,
+            note=new_note,
+            source="web",
+            aliases=new_aliases,
+        )
+        if changed:
+            stats["calibrated"].append(f"{cur.src}: {cur.dst} → {new_dst}")
+        else:
+            stats["skipped"].append(cur.src)
+
+    # 2. 追加尚未存在的联网新条目（或非 skip_updated 时的刷新）
+    for item in incoming:
+        src = item.src.strip()
+        dst = item.dst.strip()
+        if not src or not dst:
+            continue
+        key = _entry_key(item)
+        if key in handled_incoming_keys:
+            continue
+        if key in by_key:
+            cur = merged.entries[by_key[key]]
+            if cur.source == "manual" or (cur.source == "web" and skip_updated):
+                stats["skipped"].append(src)
+                continue
+            # cur.source == "auto" 或 skip_updated=False
+            merged.entries[by_key[key]] = GlossaryEntry(
+                src=cur.src or src,
+                dst=dst,
+                note=item.note.strip() or cur.note,
+                source="web",
+                aliases=list(dict.fromkeys([*item.aliases, *cur.aliases])),
+            )
+            stats["calibrated"].append(f"{src}: {cur.dst} → {dst}")
+        else:
+            by_key[key] = len(merged.entries)
+            merged.entries.append(
+                GlossaryEntry(src=src, dst=dst, note=item.note.strip(), source="web", aliases=list(item.aliases))
+            )
+            stats["added"].append(f"{src} → {dst}")
+
+    return merged, stats
+
+
+# ---------------------------------------------------------------------------
+# 联网查译名：Bangumi API + 中文维基百科辅助（仅详情页主动触发）
+# ---------------------------------------------------------------------------
+
+def _title_match_score(queries: Sequence[str], subject: Dict[str, Any]) -> float:
+    norm_queries = [_norm_title(q) for q in queries if _norm_title(q)]
+    if not norm_queries:
+        return 0.0
+
+    cand_titles = [subject.get("name") or "", subject.get("name_cn") or ""]
+    for info in subject.get("infobox") or []:
+        if info.get("key") in ("中文名", "别名"):
+            val = info.get("value")
+            if isinstance(val, str):
+                cand_titles.append(val)
+            elif isinstance(val, list):
+                for sub in val:
+                    if isinstance(sub, dict) and sub.get("v"):
+                        cand_titles.append(str(sub["v"]))
+
+    norm_cands = [_norm_title(t) for t in cand_titles if _norm_title(t)]
+    best = 0.0
+    for q in norm_queries:
+        for c in norm_cands:
+            if q == c:
+                return 1.0
+            if q in c or c in q:
+                ratio = min(len(q), len(c)) / max(1, max(len(q), len(c)))
+                best = max(best, 0.55 + 0.4 * ratio)
+    return best
+
+
+def _extract_bgm_infobox_fields(infobox: Sequence[Dict[str, Any]]) -> Tuple[str, str, List[str]]:
+    """从 Bangumi 角色 infobox 提取 (中文名, 性别, 别名列表)。"""
+    zh_name = ""
+    gender = ""
+    aliases: List[str] = []
+    tw_name = ""
+    for item in infobox or []:
+        key = str(item.get("key") or "").strip()
+        val = item.get("value")
+        if key in ("简体中文名", "中文名") and isinstance(val, str) and val.strip():
+            zh_name = val.strip()
+        elif key == "性别" and isinstance(val, str) and val.strip():
+            gender = val.strip()
+        elif key == "别名":
+            if isinstance(val, str) and val.strip():
+                aliases.append(val.strip())
+            elif isinstance(val, list):
+                for sub in val:
+                    if not isinstance(sub, dict):
+                        continue
+                    k = str(sub.get("k") or "").strip()
+                    v = str(sub.get("v") or "").strip()
+                    if not v:
+                        continue
+                    if any(tag in k for tag in ("台", "港", "中文")):
+                        if not tw_name and "台" in k:
+                            tw_name = v
+                        aliases.append(f"{k}:{v}" if k else v)
+                    elif re.search(r"[\u4e00-\u9fff]", v) and not re.search(r"[\u3040-\u30ff]", v):
+                        aliases.append(v)
+    if not zh_name and tw_name:
+        zh_name = tw_name
+    return zh_name, gender, list(dict.fromkeys(aliases))
+
+
+def _compact_gender(gender_raw: str) -> str:
+    g = str(gender_raw or "").strip().lower()
+    if g in ("female", "女", "女性"):
+        return "女"
+    if g in ("male", "男", "男性"):
+        return "男"
+    return ""
+
+
+def _fetch_bgm_character_detail(char_item: Dict[str, Any], timeout: float = 8.0) -> Optional[GlossaryEntry]:
+    cid = char_item.get("id")
+    jp_name = str(char_item.get("name") or "").strip()
+    relation = str(char_item.get("relation") or "").strip()
+    if not cid or not jp_name:
+        return None
+    try:
+        resp = requests.get(f"{BGM_API_BASE}/characters/{cid}", headers=BGM_HEADERS, timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        detail = resp.json()
+    except Exception:      # noqa: BLE001
+        return None
+
+    zh_name, info_gender, aliases = _extract_bgm_infobox_fields(detail.get("infobox") or [])
+    gender = _compact_gender(detail.get("gender") or info_gender)
+    # 若 Bangumi 角色未填中文名但原名纯汉字，跳过猜测，交给后续中文维基或 LLM 对齐
+    if not zh_name:
+        return None
+
+    note_parts = []
+    if gender:
+        note_parts.append(gender)
+    if relation in ("主角", "配角"):
+        note_parts.append(relation)
+    return GlossaryEntry(
+        src=jp_name,
+        dst=zh_name,
+        note="，".join(note_parts),
+        source="web",
+        aliases=aliases,
+    )
+
+
+def search_bangumi_subjects(queries: Sequence[str], *, limit: int = 5, timeout: float = 10.0) -> List[Dict[str, Any]]:
+    """按日文名/中文名搜索 Bangumi 漫画条目（type=1）。"""
+    clean_queries = [q.strip() for q in queries if q and q.strip()]
+    if not clean_queries:
+        return []
+
+    seen_ids = set()
+    candidates: List[Dict[str, Any]] = []
+    for query in clean_queries[:2]:
+        try:
+            resp = requests.post(
+                f"{BGM_API_BASE}/search/subjects",
+                headers={**BGM_HEADERS, "Content-Type": "application/json"},
+                json={"keyword": query, "filter": {"type": [1]}},
+                params={"limit": limit},
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                continue
+            for item in (resp.json().get("data") or []):
+                sid = item.get("id")
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                score = _title_match_score(clean_queries, item)
+                candidates.append({
+                    "id": sid,
+                    "name": str(item.get("name") or "").strip(),
+                    "name_cn": str(item.get("name_cn") or "").strip(),
+                    "summary": str(item.get("summary") or "").strip(),
+                    "score": score,
+                })
+        except Exception as err:      # noqa: BLE001
+            logger.warning("Bangumi 搜索失败 (%s): %s", query, err)
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    return candidates[:limit]
+
+
+def fetch_bangumi_glossary(subject_id: int, *, max_characters: int = 16, timeout: float = 8.0) -> List[GlossaryEntry]:
+    """拉取指定 Bangumi 条目的角色译名表。"""
+    try:
+        resp = requests.get(
+            f"{BGM_API_BASE}/subjects/{int(subject_id)}/characters",
+            headers=BGM_HEADERS,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return []
+        chars = resp.json()
+        if not isinstance(chars, list):
+            return []
+    except Exception as err:      # noqa: BLE001
+        logger.warning("Bangumi 角色列表获取失败 (%s): %s", subject_id, err)
+        return []
+
+    # 优先主角与配角
+    rel_rank = {"主角": 0, "配角": 1}
+    chars.sort(key=lambda c: rel_rank.get(str(c.get("relation") or ""), 2))
+    targets = chars[:max_characters]
+
+    entries: List[GlossaryEntry] = []
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(targets)))) as pool:
+        for entry in pool.map(lambda c: _fetch_bgm_character_detail(c, timeout=timeout), targets):
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
+def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tuple[str, str]:
+    """补充查询中文维基百科条目摘要/角色段落（静默容错，不通直接返回空）。"""
+    clean_queries = [q.strip() for q in queries if q and q.strip()]
+    for query in clean_queries[:2]:
+        try:
+            r = requests.get(
+                WIKI_API_URL,
+                headers=BGM_HEADERS,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "srlimit": 2,
+                    "format": "json",
+                },
+                timeout=timeout,
+            )
+            if r.status_code != 200:
+                continue
+            hits = (r.json().get("query") or {}).get("search") or []
+            if not hits:
+                continue
+            page_title = hits[0].get("title") or ""
+            if not page_title:
+                continue
+            r2 = requests.get(
+                WIKI_API_URL,
+                headers=BGM_HEADERS,
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "explaintext": 1,
+                    "titles": page_title,
+                    "format": "json",
+                },
+                timeout=timeout,
+            )
+            if r2.status_code != 200:
+                continue
+            pages = (r2.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                extract = str(page.get("extract") or "").strip()
+                if not extract:
+                    continue
+                # 优先截取「登场人物 / 角色」章节 + 开头简介
+                intro = extract[:700]
+                m = re.search(r"==\s*(?:登场人物|登場人物|主要角色|角色介绍|角色|人物)\s*==", extract)
+                char_sec = extract[m.start():m.start() + 2400] if m else extract[700:2200]
+                return page_title, f"{intro}\n\n{char_sec}".strip()
+        except Exception as err:      # noqa: BLE001
+            logger.debug("中文维基查询跳过 (%s): %s", query, err)
+    return "", ""
+
+
+def _parse_json_array_from_llm(raw: str) -> List[Dict[str, Any]]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    m = _CODE_FENCE_RE.search(text)
+    if m:
+        text = m.group(1).strip()
+    start = text.find("[")
+    end = text.rfind("]")
+    if start >= 0 and end > start:
+        text = text[start:end + 1]
+    try:
+        data = json.loads(text)
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def align_terms_with_web_context_via_llm(
+    web_text: str,
+    auto_entries: Sequence[GlossaryEntry],
+    *,
+    llm_call: Callable[[str, str], str],
+) -> List[GlossaryEntry]:
+    """让 LLM 严格基于已抓到的 Bangumi/维基原文提取或校准译名（禁止脱离资料编造）。"""
+    if not web_text.strip():
+        return []
+
+    auto_lines = [f"- {e.src}（当前自动暂译：{e.dst}）" for e in auto_entries if e.src]
+    auto_block = (
+        "\n\n以下是漫画阅读时自动提取、尚待校准的日文词条，请优先在资料中找它们的标准译名：\n"
+        + "\n".join(auto_lines)
+        if auto_lines else ""
+    )
+    system_prompt = (
+        "你是漫画术语校对助手。只能根据用户提供的权威联网资料提取「日文原文 → 中文译名」及简短备注。\n"
+        "严格规则：\n"
+        "1. 只能提取资料中明确出现对应关系的专有名词与人名，严禁脱离资料凭空编造；\n"
+        "2. note 控制在 12 字以内，只写性别/身份/极简称呼关系（如「女，女主」「男，前辈」），不写长句；\n"
+        "3. 只输出 JSON 数组：[{\"src\":\"日文原文\",\"dst\":\"中文译名\",\"note\":\"简注\"}]，无匹配则返回 []。"
+    )
+    user_prompt = f"联网资料：\n{web_text[:3000]}{auto_block}"
+    raw = llm_call(system_prompt, user_prompt)
+    results: List[GlossaryEntry] = []
+    for item in _parse_json_array_from_llm(raw):
+        src = str(item.get("src") or "").strip()
+        dst = str(item.get("dst") or "").strip()
+        note = str(item.get("note") or "").strip()[:24]
+        if src and dst and len(src) <= 30 and len(dst) <= 30:
+            results.append(GlossaryEntry(src=src, dst=dst, note=note, source="web"))
+    return results
+
+
+def lookup_web_glossary(
+    *,
+    title_jp: str = "",
+    title_zh: str = "",
+    title_romaji: str = "",
+    existing: Optional[GlossaryStore] = None,
+    subject_id: Optional[int] = None,
+    skip_updated: bool = True,
+    llm_call: Optional[Callable[[str, str], str]] = None,
+) -> Dict[str, Any]:
+    """详情页主动触发的联网查译名：Bangumi 优先 + 维基补充 +（可选）基于资料校准新增 auto 词条。"""
+    existing_store = parse_glossary(existing)
+    queries = [q for q in (title_jp, title_zh, title_romaji) if q and q.strip()]
+
+    candidates: List[Dict[str, Any]] = []
+    chosen: Optional[Dict[str, Any]] = None
+    if subject_id:
+        try:
+            r = requests.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}", headers=BGM_HEADERS, timeout=8.0)
+            if r.status_code == 200:
+                s = r.json()
+                chosen = {
+                    "id": s.get("id"),
+                    "name": str(s.get("name") or "").strip(),
+                    "name_cn": str(s.get("name_cn") or "").strip(),
+                    "summary": str(s.get("summary") or "").strip(),
+                    "score": 1.0,
+                }
+                candidates = [chosen]
+        except Exception as err:      # noqa: BLE001
+            logger.warning("读取指定 Bangumi 条目失败: %s", err)
+    else:
+        candidates = search_bangumi_subjects(queries)
+        if candidates and candidates[0]["score"] >= 0.55:
+            chosen = candidates[0]
+
+    web_entries: List[GlossaryEntry] = []
+    sources_used: List[str] = []
+    if chosen and chosen.get("id"):
+        bgm_entries = fetch_bangumi_glossary(int(chosen["id"]))
+        if bgm_entries:
+            web_entries.extend(bgm_entries)
+            sources_used.append(f"Bangumi（{chosen['name_cn'] or chosen['name']}）")
+
+    # 仅在 Bangumi 没查到角色，或存在待校准的 auto 条目时，补充查中文维基 + 资料内对齐
+    auto_pending = [e for e in existing_store.entries if e.source == "auto"]
+    wiki_title = ""
+    wiki_excerpt = ""
+    if not web_entries or auto_pending:
+        wiki_queries = []
+        if chosen and chosen.get("name_cn"):
+            wiki_queries.append(chosen["name_cn"])
+        if title_zh:
+            wiki_queries.append(title_zh)
+        if title_jp:
+            wiki_queries.append(title_jp)
+        wiki_title, wiki_excerpt = fetch_zh_wiki_excerpt(wiki_queries)
+        if wiki_excerpt:
+            sources_used.append(f"中文维基（{wiki_title}）")
+
+    web_context_parts = []
+    if chosen and chosen.get("summary"):
+        web_context_parts.append(f"作品简介（{chosen['name']} / {chosen['name_cn']}）：\n{chosen['summary']}")
+    if wiki_excerpt:
+        web_context_parts.append(f"中文维基条目（{wiki_title}）：\n{wiki_excerpt}")
+
+    if llm_call is not None and web_context_parts and (not web_entries or auto_pending):
+        try:
+            aligned = align_terms_with_web_context_via_llm(
+                "\n\n".join(web_context_parts),
+                auto_pending,
+                llm_call=llm_call,
+            )
+            # Bangumi 直出的角色表优先级更高，LLM 基于资料抽取的仅作补充与 auto 校准
+            seen_web = {_norm_key(e.src) for e in web_entries}
+            for item in aligned:
+                if _norm_key(item.src) not in seen_web:
+                    web_entries.append(item)
+                    seen_web.add(_norm_key(item.src))
+        except Exception as err:      # noqa: BLE001
+            logger.warning("联网资料对齐阶段跳过: %s", err)
+
+    merged, stats = merge_glossary_entries(
+        existing_store, web_entries, mode="web_sync", skip_updated=skip_updated
+    )
+    if chosen and chosen.get("id"):
+        merged.web_subject = {
+            "id": chosen["id"],
+            "name": chosen.get("name") or "",
+            "name_cn": chosen.get("name_cn") or "",
+        }
+    return {
+        "store": merged,
+        "stats": stats,
+        "chosen": chosen,
+        "candidates": candidates,
+        "web_entries": web_entries,
+        "sources_used": sources_used,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 每话翻完静默增量提取（绝不联网，仅锚定本话真实 OCR 原文与译文）
+# ---------------------------------------------------------------------------
+
+def extract_chapter_glossary_incremental(
+    dialogue_pairs: Sequence[Tuple[str, str]],
+    existing: Any,
+    *,
+    llm_call: Callable[[str, str], str],
+    max_pairs: int = 120,
+) -> Tuple[GlossaryStore, Dict[str, List[str]]]:
+    """根据本话实际翻译过的 (OCR原文, 译文) 增量抽取新出现的人名与专有名词。"""
+    existing_store = parse_glossary(existing)
+    clean_pairs = []
+    for src, dst in dialogue_pairs or ():
+        s = str(src or "").strip()
+        d = str(dst or "").strip()
+        if len(s) >= 2 and d and not d.startswith("【翻译失败】") and s != d:
+            clean_pairs.append((s, d))
+    if len(clean_pairs) < 2:
+        return existing_store, {"added": [], "calibrated": [], "skipped": []}
+
+    existing_lines = [
+        f"- {e.src} → {e.dst}" for e in existing_store.entries if e.src or e.dst
+    ]
+    existing_block = "\n".join(existing_lines) if existing_lines else "（暂无）"
+
+    dialogue_lines = []
+    total_chars = 0
+    for s, d in clean_pairs[:max_pairs]:
+        line = f"{s} | {d}"
+        if total_chars + len(line) > 3600:
+            break
+        dialogue_lines.append(line)
+        total_chars += len(line)
+
+    system_prompt = (
+        "你是漫画术语自动整理助手。请从本话对话的「日文原文 | 中文译文」中，"
+        "只提取**新出现的**重要专有名词：人物姓名/昵称、地名、组织/学校/作品内特有设定。\n"
+        "严格要求：\n"
+        "1. 严禁重复输出「已有术语表」里已经存在的词条；\n"
+        "2. 严禁提取普通日常词汇、拟声词、感叹词或整句对话；\n"
+        "3. `src` 必须是本话日文原文里真实出现的专有名词片段，`dst` 是对应中文译名；\n"
+        "4. `note` 可选，控制在 12 字以内，仅写从本话能明确看出的性别/称呼关系/简短口吻（如「女，用敬语」），不确定就留空字符串；\n"
+        "5. 只输出 JSON 数组：[{\"src\":\"...\",\"dst\":\"...\",\"note\":\"...\"}]，没有新专名就输出 []。"
+    )
+    user_prompt = (
+        f"【已有术语表】\n{existing_block}\n\n"
+        f"【本话对话（日文 | 中文）】\n" + "\n".join(dialogue_lines)
+    )
+    raw = llm_call(system_prompt, user_prompt)
+    incoming: List[GlossaryEntry] = []
+    for item in _parse_json_array_from_llm(raw):
+        src = str(item.get("src") or "").strip()
+        dst = str(item.get("dst") or "").strip()
+        note = str(item.get("note") or "").strip()[:24]
+        if not src or not dst or len(src) > 24 or len(dst) > 24:
+            continue
+        incoming.append(GlossaryEntry(src=src, dst=dst, note=note, source="auto"))
+
+    return merge_glossary_entries(existing_store, incoming, mode="auto_append")

@@ -223,9 +223,12 @@ def translate_batch_text(text_list, target_language, model_provider,
     # 构造基础 system prompt（单条重试用，不带 <|n|> 批量格式要求，防止模型乱加标记）
     base_system_prompt = prompt_content or constants.DEFAULT_PROMPT
     
-    # 动态注入术语表
-    if glossary and glossary.strip():
-        base_system_prompt += f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
+    # 动态注入术语表（结构化 日文→中文 + 轻量性别/称呼/口吻备忘，兼容旧纯文本）
+    if glossary and str(glossary).strip():
+        from .glossary import format_glossary_for_prompt
+        glossary_block = format_glossary_for_prompt(glossary)
+        if glossary_block:
+            base_system_prompt += f"\n\n{glossary_block}"
     
     system_prompt = base_system_prompt + "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
     single_system_prompt = base_system_prompt + "\n重要：只输出最终中文译文，不要输出编号标记、思考过程或解释。"
@@ -435,11 +438,11 @@ def translate_batch_stream(text_list, target_language, model_provider,
 
     batch_prompt = _assemble_batch_prompt(valid_texts)
     system_prompt = prompt_content or constants.DEFAULT_PROMPT
-    if glossary and glossary.strip():
-        system_prompt += (
-            f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n"
-            "请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
-        )
+    if glossary and str(glossary).strip():
+        from .glossary import format_glossary_for_prompt
+        glossary_block = format_glossary_for_prompt(glossary)
+        if glossary_block:
+            system_prompt += f"\n\n{glossary_block}"
     system_prompt += "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
 
     if rpm_limit_translation and rpm_limit_translation > 0:
@@ -725,3 +728,30 @@ def test_connection(model_provider, api_key=None, model_name=None, base_url=None
         
     except Exception as e:
         return False, str(e)
+
+
+def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: float = 45.0) -> str:
+    """复用当前配置的翻译模型执行一次轻量术语提取/对齐请求（遵守 RPM 限流）。"""
+    from .config import config as saber_config
+
+    provider = saber_config.model_provider
+    spec = registry.get(provider)
+    if spec is None:
+        return ""
+    api_key = (saber_config.api_key or "").strip()
+    if spec.capabilities.needs_api_key and not api_key:
+        return ""
+    raw = translate_single_text(
+        user_prompt,
+        target_language="zh",
+        model_provider=provider,
+        api_key=api_key,
+        model_name=saber_config.model_name,
+        prompt_content=system_prompt,
+        use_json_format=False,
+        custom_base_url=saber_config.base_url,
+        rpm_limit_translation=saber_config.rpm_limit,
+        max_retries=1,
+        timeout=timeout,
+    )
+    return "" if _is_failed_result(raw) else raw

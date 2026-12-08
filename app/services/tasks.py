@@ -169,7 +169,8 @@ class ChapterTask:
         return (self.as_legacy_tuple(), self.base_dir, self.manga_title)
 
     def as_translate_payload(self) -> dict:
-        return {"cap_id": self.chapter_id, "base_dir": self.base_dir,
+        return {"cap_id": self.chapter_id, "manga_id": self.manga_id,
+                "base_dir": self.base_dir,
                 "ch_title": clean_filename(self.title or self.chapter_str),
                 "manga_title": self.manga_title, "glossary": self.glossary,
                 "chapter_dir": self.chapter_dir}

@@ -171,12 +171,17 @@ class SaberPipeline:
         chunk_bubbles = 0
 
         def _render_entry(idx, entries, per_page_total, per_page_failed):
-            src_path, dst_path, pctx, _tb = entries[idx]
+            src_path, dst_path, pctx, text_blocks = entries[idx]
             total_b = per_page_total[idx]
             failed_b = per_page_failed[idx]
             pctx.stats["bubbles"] = total_b
             pctx.stats["failed_bubbles"] = failed_b
             pctx.stats["translated_ok"] = max(0, total_b - failed_b)
+            pctx.stats["dialogue_pairs"] = [
+                (getattr(b, "original_text", "") or "", getattr(b, "translated_text", "") or "")
+                for b in text_blocks
+                if getattr(b, "translation_successful", False)
+            ]
             if not pctx.ok:
                 return (src_path, dst_path, False, dict(pctx.stats))
             pctx = self.runner.run_page(pctx, render_plan)

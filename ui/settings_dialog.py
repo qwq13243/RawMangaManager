@@ -144,6 +144,14 @@ class SettingsDialog(QDialog):
         rpm_row.addStretch()
         form_trans.addRow("API 限流适配", rpm_row)
 
+        self.cb_auto_glossary = QCheckBox("每话翻完自动静默追加新术语（不联网、不覆盖已有词条）")
+        self.cb_auto_glossary.setChecked(db.get_setting('saber_auto_glossary', '1') == '1')
+        self.cb_auto_glossary.setToolTip(
+            "开启后，每翻译完一话会自动从本话真实 OCR 对话中增量提取新人名/专名并写入术语表，"
+            "下一话自动生效；联网查标准译名请在漫画详情页「术语表」中手动触发。"
+        )
+        form_trans.addRow("自动术语表", self.cb_auto_glossary)
+
         # 翻译失败自动重试：批量里个别条目失败会逐条重试，整页有问题会整页重试
         retry_row = QHBoxLayout()
         self.spin_item_retries = QSpinBox(); self.spin_item_retries.setRange(0, 5)
@@ -379,6 +387,7 @@ class SettingsDialog(QDialog):
         db.set_setting("saber_use_lama", "1" if self.cb_use_lama.isChecked() else "0")
         db.set_setting("saber_low_rpm_mode", "1" if self.cb_low_rpm_mode.isChecked() else "0")
         db.set_setting("saber_rpm_limit", str(self.spin_rpm_limit.value()))
+        db.set_setting("saber_auto_glossary", "1" if self.cb_auto_glossary.isChecked() else "0")
         db.set_setting("saber_translate_item_retries", str(self.spin_item_retries.value()))
         db.set_setting("saber_translate_page_retries", str(self.spin_page_retries.value()))
         # Base URL, RPM, Retry, Mode are no longer in UI, but keep existing values or defaults in DB

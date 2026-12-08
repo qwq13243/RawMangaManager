@@ -57,7 +57,23 @@ class TranslationWorker(JobThread):
             cap_id = task['cap_id']
             base_dir = task['base_dir']
             ch_title = task['ch_title']
+            manga_id = int(task.get('manga_id') or 0)
             glossary = task.get('glossary', '') # 获取术语表
+            # 若能定位漫画 ID，每章开始前读取数据库最新术语表，确保上一话自动追加的术语立刻生效
+            try:
+                from core.database import db as _db
+                if not manga_id and cap_id:
+                    row = _db.query_one("SELECT manga_id FROM chapters WHERE id=?", (cap_id,))
+                    if row is not None:
+                        manga_id = int(row["manga_id"])
+                if manga_id:
+                    detail = _db.get_manga_detail(manga_id)
+                    if detail is not None and 'glossary' in detail.keys():
+                        latest = detail['glossary'] or ''
+                        if latest:
+                            glossary = latest
+            except Exception:      # noqa: BLE001
+                logger.debug("读取最新术语表失败，沿用任务内术语表", exc_info=True)
             
             chapter_dir = task.get("chapter_dir") or os.path.join(base_dir, ch_title)
             if not os.path.isdir(chapter_dir):
@@ -100,6 +116,7 @@ class TranslationWorker(JobThread):
                 # 本章结果统计：ok=完全成功 / partial=有气泡没翻出来 / failed=整页失败
                 ok_pages = partial_pages = hard_failed = 0
                 low_rpm_mode = bool(getattr(saber_config, "low_rpm_mode", False))
+                chapter_dialogue_pairs = []
 
                 def _retry_single_page(img_idx_display, src_path, dst_path, img_name, page_state, start_attempt=1):
                     attempts = max(1, int(page_retries) + 1)
@@ -128,6 +145,8 @@ class TranslationWorker(JobThread):
                             page_status = "ok"
                             page_state.update({"status": "ok", "attempts": attempt,
                                                "failed_bubbles": 0, "updated": time.time()})
+                            if stats.get("dialogue_pairs"):
+                                chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
                             self.log_signal.emit(f"  - 完成: {img_name}")
                             break
                         page_status = "partial" if success else "failed"
@@ -179,6 +198,8 @@ class TranslationWorker(JobThread):
                             last_error = ""
                             page_state.update({"status": "ok", "attempts": 1,
                                                "failed_bubbles": 0, "updated": time.time()})
+                            if (stats or {}).get("dialogue_pairs"):
+                                chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
                             self.log_signal.emit(f"  - [{disp}/{total_imgs}] 完成: {img_name}")
                         else:
                             page_status = "partial" if success else "failed"
@@ -241,6 +262,28 @@ class TranslationWorker(JobThread):
                             self.log_signal.emit(
                                 f"本章未完成：成功 {ok_pages}/{total_imgs} 页，"
                                 f"部分成功 {partial_pages} 页，失败 {hard_failed} 页，后续会重试")
+
+                        # 每话翻完静默增量提取新专名（仅基于本话真实 OCR 原文，不联网、不覆盖已有条目）
+                        if (manga_id and chapter_dialogue_pairs
+                                and bool(getattr(saber_config, "auto_glossary", True))
+                                and not ctx.cancelled):
+                            try:
+                                from core.saber.glossary import (
+                                    extract_chapter_glossary_incremental, serialize_glossary,
+                                )
+                                from core.saber.translator import run_glossary_llm_call
+                                merged_store, g_stats = extract_chapter_glossary_incremental(
+                                    chapter_dialogue_pairs,
+                                    glossary,
+                                    llm_call=run_glossary_llm_call,
+                                )
+                                added = g_stats.get("added") or []
+                                if added:
+                                    db.update_manga_glossary(manga_id, serialize_glossary(merged_store))
+                                    preview = "、".join(added[:5]) + ("..." if len(added) > 5 else "")
+                                    self.log_signal.emit(f"  - 术语表静默追加 {len(added)} 条新词: {preview}")
+                            except Exception as g_err:      # noqa: BLE001
+                                logger.warning("章节术语自动追加失败（不影响成图）: %s", g_err)
                     
             except Exception as e:
                 logger.error(f"Chapter failed {ch_title}: {e}", exc_info=True)

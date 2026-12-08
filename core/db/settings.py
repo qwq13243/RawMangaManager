@@ -96,6 +96,7 @@ _CHECKS = (
     ("saber_max_retries", int, 3),
     ("saber_rpm_limit", int, 60),
     ("saber_low_rpm_mode", bool, False),
+    ("saber_auto_glossary", bool, True),         # 每话翻完自动静默增量提取术语表（不联网）
     ("saber_render_auto_font", bool, True),
     ("saber_render_font_min", int, 14),
     ("saber_render_font_max", int, 42),

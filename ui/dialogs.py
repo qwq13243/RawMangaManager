@@ -793,39 +793,14 @@ class DetailDialog(QDialog):
         self.log(f"✅ 已导入本地章节: {title_original} ({len(images)} 页)")
 
     def open_glossary_editor(self):
-        """打开术语表编辑器"""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("编辑术语表")
-        dlg.resize(400, 300)
-        layout = QVBoxLayout(dlg)
-        
-        layout.addWidget(QLabel("请填写专有名词（只有中文），每行一个："))
-        
-        editor = QTextEdit()
-        # 获取现有术语
-        # self.manga_info 是一个 Row 对象，可以通过列名或索引访问
-        # 由于我们刚刚添加了 glossary 列，需要重新获取最新的 manga_info
+        """打开结构化术语表与联网校准对话框"""
+        from ui.glossary_dialog import GlossaryDialog
+
         self.manga_info = db.get_manga_detail(self.manga_id)
-        current_glossary = ""
-        # 兼容处理：检查是否存在 glossary 字段
-        if 'glossary' in self.manga_info.keys():
-            current_glossary = self.manga_info['glossary'] or ""
-        
-        editor.setPlainText(current_glossary)
-        layout.addWidget(editor)
-        
-        btn_save = QPushButton("保存")
-        def save():
-            text = editor.toPlainText().strip()
-            db.update_manga_glossary(self.manga_id, text)
-            self.manga_info = db.get_manga_detail(self.manga_id) # 刷新缓存
-            self.log("术语表已更新")
-            dlg.accept()
-            
-        btn_save.clicked.connect(save)
-        layout.addWidget(btn_save)
-        
-        dlg.exec()
+        dlg = GlossaryDialog(self.manga_id, self.manga_info, parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            self.manga_info = db.get_manga_detail(self.manga_id)
+            self.log(f"术语表已更新（共 {len(dlg.store.entries)} 条）")
 
     def delete_manga_confirm(self):
         busy = resource_locks.conflict_for(download_lock_keys(self.manga_id) + translate_lock_keys(self.manga_id))

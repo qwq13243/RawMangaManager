@@ -55,8 +55,18 @@ class PageCache:
     def __init__(self, capacity: int = 8):
         self.capacity = capacity
         self._items = OrderedDict()
+        self._quit_hooked = False
+
+    def _ensure_quit_hook(self) -> None:
+        if self._quit_hooked:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.clear)
+            self._quit_hooked = True
 
     def get(self, path: str):
+        self._ensure_quit_hook()
         try:
             mtime = os.path.getmtime(path)
         except OSError:

@@ -1195,7 +1195,44 @@ def test_settings_dialog_persists_detector_and_detect_size():
         dlg2 = SettingsDialog()
         assert dlg2.detector_combo.currentData() == "rtdetr"
         assert dlg2.detect_size_combo.currentData() == 2048
+        assert dlg2.cb_auto_glossary.isChecked() is True
+        dlg2.cb_auto_glossary.setChecked(False)
+        dlg2.save_settings()
         dlg2.close()
+        assert db.get_setting("saber_auto_glossary") == "0"
+    finally:
+        _cleanup()
+
+
+def test_glossary_dialog_table_edit_locks_manual_and_persists():
+    ids, _library = _prepare_db(manga_count=1, chapters=0)
+    try:
+        from core.saber.glossary import GlossaryEntry, GlossaryStore, parse_glossary, serialize_glossary
+        from ui.glossary_dialog import GlossaryDialog
+
+        db = get_db()
+        seed = GlossaryStore(entries=[
+            GlossaryEntry(src="フェルン", dst="菲伦", note="女", source="web"),
+            GlossaryEntry(src="黒戸", dst="黑户", note="", source="auto"),
+        ])
+        db.update_manga_glossary(ids[0], serialize_glossary(seed))
+        info = db.get_manga_detail(ids[0])
+
+        dlg = GlossaryDialog(ids[0], info)
+        assert dlg.chk_skip_updated.isChecked() is True, "默认应勾选跳过已更新项"
+        assert dlg.table.rowCount() == 2
+        # 修改第 0 行的中文译名，应自动锁定为 manual
+        dlg.table.item(0, 1).setText("费伦（自定义）")
+        assert dlg.table.item(0, 3).data(0x0100) == "manual"  # Qt.UserRole
+        dlg.save_and_close()
+        dlg.close()
+        dlg.deleteLater()
+        _app.processEvents()
+
+        reloaded = parse_glossary(db.get_manga_detail(ids[0])["glossary"])
+        assert reloaded.entries[0].dst == "费伦（自定义）"
+        assert reloaded.entries[0].source == "manual"
+        assert reloaded.entries[1].source == "auto"
     finally:
         _cleanup()
 
@@ -1229,6 +1266,8 @@ def test_reader_resolves_retranslate_paths_for_raw_and_trans():
             assert os.path.normpath(dst2) == os.path.normpath(trans_p)
         finally:
             reader.close()
+            from reader import _page_cache
+            _page_cache.clear()
     finally:
         _cleanup()
 
@@ -1248,6 +1287,13 @@ def _run_all():
             failed += 1
             print(f"  [ERROR] {test.__name__}: {type(error).__name__}: {error}")
     print(f"\n{len(tests) - failed}/{len(tests)} 项通过")
+    import gc
+    for w in list(_app.topLevelWidgets()):
+        w.close()
+        w.deleteLater()
+    _app.processEvents()
+    gc.collect()
+    _app.processEvents()
     return failed
 
 
