@@ -9,6 +9,7 @@
 
 扩展点：`pipeline.runner.add_stage(...)` / `add_hook(Hook("after_translate", fn))`。
 """
+import gc
 import logging
 import queue
 import threading
@@ -29,6 +30,40 @@ logger = logging.getLogger("SaberPipeline")
 
 # 兼容旧名字（外部/测试可能引用）
 _apply_auto_font_sizes = apply_auto_font_sizes
+
+_shared_pipeline = None
+_shared_pipeline_lock = threading.Lock()
+
+
+def release_gpu_memory() -> None:
+    """回收 Python 大图对象并把 PyTorch 缓存显存块归还给操作系统（防止 200 页单行本或停止任务后显存碎片拖卡系统）。"""
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:      # noqa: BLE001
+        pass
+
+
+def get_shared_pipeline() -> "SaberPipeline":
+    """获取进程级共享 SaberPipeline，避免每次新建任务重复加载 DBNet/RT-DETR/MangaOCR 导致显存叠加泄漏。"""
+    global _shared_pipeline
+    with _shared_pipeline_lock:
+        if _shared_pipeline is None:
+            _shared_pipeline = SaberPipeline()
+        return _shared_pipeline
+
+
+def _clear_page_context(pctx: PageContext) -> None:
+    """立刻释放单页持有的全分辨率 PIL 图像与检测掩膜，避免多页累积占用数 GB 内存。"""
+    if pctx is None:
+        return
+    pctx.image = None
+    pctx.det_mask = None
+    pctx.clean_bg = None
+    if isinstance(pctx.cache, dict):
+        pctx.cache.clear()
 
 
 class SaberPipeline:
@@ -101,12 +136,15 @@ class SaberPipeline:
                       api_key=None,
                       model_name=None,
                       glossary="",
-                      stats=None):
+                      stats=None,
+                      cancel_check=None):
         """把一页从生肉处理成熟肉。
 
         stats：可选字典，调用方传进来后会被填入这一页的统计
         （bubbles / failed_bubbles / translated_ok），用于"这页要不要重试"的判断。
         """
+        if cancel_check and cancel_check():
+            return False
         logger.info("Processing image: %s", image_path)
 
         # 1. Load Image
@@ -121,26 +159,31 @@ class SaberPipeline:
                                      model_name=model_name, glossary=glossary)
         ctx = PageContext(image=image, source_path=str(image_path), output_path=str(output_path),
                           stats=stats if stats is not None else {})
-        ctx = self.runner.run_page(ctx, plan)
+        try:
+            ctx = self.runner.run_page(ctx, plan, cancel_check=cancel_check)
 
-        if not ctx.ok:
-            logger.error("流水线失败: %s", ctx.error)
-            return False
+            if cancel_check and cancel_check():
+                return False
+            if not ctx.ok:
+                logger.error("流水线失败: %s", ctx.error)
+                return False
 
-        # 没有气泡：原图直接当结果（与旧行为一致）
-        if ctx.cache.get("no_bubbles"):
-            logger.warning("No bubbles detected, keeping original image.")
-            image.save(output_path)
+            # 没有气泡：原图直接当结果（与旧行为一致）
+            if ctx.cache.get("no_bubbles"):
+                logger.warning("No bubbles detected, keeping original image.")
+                image.save(output_path)
+                return True
+
+            final_image = ctx.cache.get("final")
+            if final_image is None:
+                logger.error("流水线没有产出成图")
+                return False
+
+            logger.info("Saving to %s", output_path)
+            final_image.save(output_path)
             return True
-
-        final_image = ctx.cache.get("final")
-        if final_image is None:
-            logger.error("流水线没有产出成图")
-            return False
-
-        logger.info("Saving to %s", output_path)
-        final_image.save(output_path)
-        return True
+        finally:
+            _clear_page_context(ctx)
 
     def process_chapter_batch(self, page_pairs, *,
                               target_language='zh',
@@ -172,29 +215,32 @@ class SaberPipeline:
 
         def _render_entry(idx, entries, per_page_total, per_page_failed):
             src_path, dst_path, pctx, text_blocks = entries[idx]
-            total_b = per_page_total[idx]
-            failed_b = per_page_failed[idx]
-            pctx.stats["bubbles"] = total_b
-            pctx.stats["failed_bubbles"] = failed_b
-            pctx.stats["translated_ok"] = max(0, total_b - failed_b)
-            pctx.stats["dialogue_pairs"] = [
-                (getattr(b, "original_text", "") or "", getattr(b, "translated_text", "") or "")
-                for b in text_blocks
-                if getattr(b, "translation_successful", False)
-            ]
-            if not pctx.ok:
-                return (src_path, dst_path, False, dict(pctx.stats))
-            pctx = self.runner.run_page(pctx, render_plan)
-            final_image = pctx.cache.get("final") if pctx.ok else None
-            if final_image is None:
-                return (src_path, dst_path, False, dict(pctx.stats))
             try:
-                final_image.save(dst_path)
-                return (src_path, dst_path, True, dict(pctx.stats))
-            except Exception as error:      # noqa: BLE001
-                logger.error("保存渲染图失败 %s: %s", dst_path, error)
-                pctx.stats["save_error"] = str(error)
-                return (src_path, dst_path, False, dict(pctx.stats))
+                total_b = per_page_total[idx]
+                failed_b = per_page_failed[idx]
+                pctx.stats["bubbles"] = total_b
+                pctx.stats["failed_bubbles"] = failed_b
+                pctx.stats["translated_ok"] = max(0, total_b - failed_b)
+                pctx.stats["dialogue_pairs"] = [
+                    (getattr(b, "original_text", "") or "", getattr(b, "translated_text", "") or "")
+                    for b in text_blocks
+                    if getattr(b, "translation_successful", False)
+                ]
+                if not pctx.ok or (cancel_check and cancel_check()):
+                    return (src_path, dst_path, False, dict(pctx.stats))
+                pctx = self.runner.run_page(pctx, render_plan, cancel_check=cancel_check)
+                final_image = pctx.cache.get("final") if pctx.ok else None
+                if final_image is None or (cancel_check and cancel_check()):
+                    return (src_path, dst_path, False, dict(pctx.stats))
+                try:
+                    final_image.save(dst_path)
+                    return (src_path, dst_path, True, dict(pctx.stats))
+                except Exception as error:      # noqa: BLE001
+                    logger.error("保存渲染图失败 %s: %s", dst_path, error)
+                    pctx.stats["save_error"] = str(error)
+                    return (src_path, dst_path, False, dict(pctx.stats))
+            finally:
+                _clear_page_context(pctx)
 
         def _flush_chunk():
             nonlocal chunk_entries, chunk_bubbles
@@ -204,6 +250,9 @@ class SaberPipeline:
             chunk_entries = []
             chunk_bubbles = 0
 
+            def _is_cancelled() -> bool:
+                return bool(cancel_check and cancel_check())
+
             flat_texts = []
             flat_refs = []      # (entry_idx, block)
             for idx, (_src, _dst, _pctx, text_blocks) in enumerate(entries):
@@ -211,7 +260,7 @@ class SaberPipeline:
                     flat_texts.append(block.original_text)
                     flat_refs.append((idx, block))
 
-            if progress_cb and flat_texts:
+            if progress_cb and flat_texts and not _is_cancelled():
                 progress_cb(
                     f"  - 流式合并翻译: {len(entries)} 页共 {len(flat_texts)} 个气泡（1次流式请求 + 并行消字）"
                 )
@@ -227,21 +276,26 @@ class SaberPipeline:
             def _run_masks():
                 for idx, (_src, _dst, pctx, _tb) in enumerate(entries):
                     try:
-                        if not (cancel_check and cancel_check()):
-                            self.runner.run_page(pctx, mask_plan)
+                        if not _is_cancelled():
+                            self.runner.run_page(pctx, mask_plan, cancel_check=cancel_check)
                     finally:
                         mask_ready[idx].set()
 
             def _dispatch_page(entry_idx: int):
+                if _is_cancelled():
+                    return
                 with state_lock:
                     if entry_idx in dispatched:
                         return
                     dispatched.add(entry_idx)
-                mask_ready[entry_idx].wait()
-                ready_queue.put(entry_idx)
+                while not mask_ready[entry_idx].wait(timeout=0.1):
+                    if _is_cancelled():
+                        return
+                if not _is_cancelled():
+                    ready_queue.put(entry_idx)
 
             def _on_stream_item(pos: int, trans_text: str):
-                if pos < 0 or pos >= len(flat_refs):
+                if _is_cancelled() or pos < 0 or pos >= len(flat_refs):
                     return
                 entry_idx, block = flat_refs[pos]
                 should_dispatch = False
@@ -256,12 +310,12 @@ class SaberPipeline:
                     _dispatch_page(entry_idx)
 
             def _on_thinking():
-                if progress_cb:
+                if progress_cb and not _is_cancelled():
                     progress_cb("  - 模型正在思考中，即将逐页流式输出译文...")
 
             def _run_translate():
                 try:
-                    if flat_texts:
+                    if flat_texts and not _is_cancelled():
                         results = translate_batch_stream(
                             flat_texts,
                             target_language=trans_plan.pair[1],
@@ -277,86 +331,117 @@ class SaberPipeline:
                             on_thinking=_on_thinking,
                             cancel_check=cancel_check,
                         )
-                        for pos, (entry_idx, block) in enumerate(flat_refs):
-                            if getattr(block, "translation_successful", False):
-                                continue
-                            cand = results[pos] if pos < len(results) else "【翻译失败】"
-                            if _is_failed_translation(cand):
+                        if not _is_cancelled():
+                            for pos, (entry_idx, block) in enumerate(flat_refs):
+                                if getattr(block, "translation_successful", False):
+                                    continue
+                                cand = results[pos] if pos < len(results) else "【翻译失败】"
+                                if _is_failed_translation(cand):
+                                    block.translated_text = getattr(block, "original_text", "") or ""
+                                    block.translation_successful = False
+                                    per_page_failed[entry_idx] += 1
+                                else:
+                                    block.translated_text = cand
+                                    block.translation_successful = True
+                except Exception as error:      # noqa: BLE001
+                    if not _is_cancelled():
+                        logger.error("流式合并翻译异常: %s", error)
+                        for entry_idx, block in flat_refs:
+                            if not getattr(block, "translation_successful", False):
                                 block.translated_text = getattr(block, "original_text", "") or ""
                                 block.translation_successful = False
                                 per_page_failed[entry_idx] += 1
-                            else:
-                                block.translated_text = cand
-                                block.translation_successful = True
-                except Exception as error:      # noqa: BLE001
-                    logger.error("流式合并翻译异常: %s", error)
-                    for entry_idx, block in flat_refs:
-                        if not getattr(block, "translation_successful", False):
-                            block.translated_text = getattr(block, "original_text", "") or ""
-                            block.translation_successful = False
-                            per_page_failed[entry_idx] += 1
                 finally:
-                    for idx in range(len(entries)):
-                        _dispatch_page(idx)
+                    if not _is_cancelled():
+                        for idx in range(len(entries)):
+                            _dispatch_page(idx)
                     ready_queue.put(None)
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                mask_future = pool.submit(_run_masks)
-                trans_future = pool.submit(_run_translate)
-                while True:
-                    entry_idx = ready_queue.get()
-                    if entry_idx is None:
-                        break
-                    if cancel_check and cancel_check():
-                        continue
-                    yield _render_entry(entry_idx, entries, per_page_total, per_page_failed)
-                mask_future.result()
-                trans_future.result()
-
-        for src_path, dst_path in page_pairs:
-            if cancel_check and cancel_check():
-                break
             try:
-                image = Image.open(src_path).convert("RGB")
-            except Exception as error:      # noqa: BLE001
-                logger.error("Failed to load image: %s", error)
-                yield (src_path, dst_path, False, {"load_error": str(error)})
-                continue
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    mask_future = pool.submit(_run_masks)
+                    trans_future = pool.submit(_run_translate)
+                    while True:
+                        if _is_cancelled():
+                            break
+                        try:
+                            entry_idx = ready_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            if trans_future.done():
+                                break
+                            continue
+                        if entry_idx is None:
+                            break
+                        if _is_cancelled():
+                            break
+                        yield _render_entry(entry_idx, entries, per_page_total, per_page_failed)
+                    mask_future.result()
+                    trans_future.result()
+            finally:
+                for _src, _dst, pctx, _tb in entries:
+                    _clear_page_context(pctx)
+                release_gpu_memory()
 
-            pctx = PageContext(image=image, source_path=str(src_path),
-                               output_path=str(dst_path), stats={})
-            pctx = self.runner.run_page(pctx, detect_ocr_plan)
-            if not pctx.ok:
-                yield (src_path, dst_path, False, dict(pctx.stats))
-                continue
-            if pctx.cache.get("no_bubbles"):
-                image.save(dst_path)
-                yield (src_path, dst_path, True, dict(pctx.stats))
-                continue
-
-            text_blocks = []
-            for block in pctx.blocks:
-                if getattr(block, "original_text", "").strip():
-                    text_blocks.append(block)
-                else:
-                    block.translated_text = ""
-                    block.translation_successful = False
-
-            if not text_blocks:
-                image.save(dst_path)
-                yield (src_path, dst_path, True, dict(pctx.stats))
-                continue
-
-            if chunk_entries and (chunk_bubbles + len(text_blocks) > max_bubbles_per_batch
-                                  or len(chunk_entries) >= max_pages_per_batch):
-                for outcome in _flush_chunk():
-                    yield outcome
+        try:
+            for src_path, dst_path in page_pairs:
                 if cancel_check and cancel_check():
                     break
+                try:
+                    image = Image.open(src_path).convert("RGB")
+                except Exception as error:      # noqa: BLE001
+                    logger.error("Failed to load image: %s", error)
+                    yield (src_path, dst_path, False, {"load_error": str(error)})
+                    continue
 
-            chunk_entries.append((src_path, dst_path, pctx, text_blocks))
-            chunk_bubbles += len(text_blocks)
+                pctx = PageContext(image=image, source_path=str(src_path),
+                                   output_path=str(dst_path), stats={})
+                pctx = self.runner.run_page(pctx, detect_ocr_plan, cancel_check=cancel_check)
+                if cancel_check and cancel_check():
+                    _clear_page_context(pctx)
+                    break
+                if not pctx.ok:
+                    stats_copy = dict(pctx.stats)
+                    _clear_page_context(pctx)
+                    yield (src_path, dst_path, False, stats_copy)
+                    continue
+                if pctx.cache.get("no_bubbles"):
+                    image.save(dst_path)
+                    stats_copy = dict(pctx.stats)
+                    _clear_page_context(pctx)
+                    yield (src_path, dst_path, True, stats_copy)
+                    continue
 
-        if not (cancel_check and cancel_check()):
-            for outcome in _flush_chunk():
-                yield outcome
+                text_blocks = []
+                for block in pctx.blocks:
+                    if getattr(block, "original_text", "").strip():
+                        text_blocks.append(block)
+                    else:
+                        block.translated_text = ""
+                        block.translation_successful = False
+
+                if not text_blocks:
+                    image.save(dst_path)
+                    stats_copy = dict(pctx.stats)
+                    _clear_page_context(pctx)
+                    yield (src_path, dst_path, True, stats_copy)
+                    continue
+
+                if chunk_entries and (chunk_bubbles + len(text_blocks) > max_bubbles_per_batch
+                                      or len(chunk_entries) >= max_pages_per_batch):
+                    for outcome in _flush_chunk():
+                        yield outcome
+                    if cancel_check and cancel_check():
+                        _clear_page_context(pctx)
+                        break
+
+                chunk_entries.append((src_path, dst_path, pctx, text_blocks))
+                chunk_bubbles += len(text_blocks)
+
+            if not (cancel_check and cancel_check()):
+                for outcome in _flush_chunk():
+                    yield outcome
+        finally:
+            for _src, _dst, pctx, _tb in chunk_entries:
+                _clear_page_context(pctx)
+            chunk_entries.clear()
+            release_gpu_memory()

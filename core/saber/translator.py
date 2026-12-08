@@ -5,7 +5,7 @@ import re
 import os
 from core.http import HttpPolicy, build_session, describe_error
 from core.http import request as http_request
-from core.ratelimit import RateLimiter, RetryPolicy, parse_retry_after
+from core.ratelimit import RateLimiter, RetryPolicy, interruptible_sleep, parse_retry_after
 from core.trans import RequestContext, TextRequest, registry as provider_registry
 from . import config as constants
 
@@ -210,12 +210,15 @@ def translate_batch_text(text_list, target_language, model_provider,
                           glossary: str = "",
                           item_retries: int = 2,
                           batch_retry: bool = False,
-                          timeout: float = None):
+                          timeout: float = None,
+                          cancel_check=None):
     """
     批量翻译文本列表。
     """
     if not text_list:
         return []
+    if cancel_check and cancel_check():
+        return [""] * len(text_list)
         
     # 过滤空文本，记录原始索引
     valid_indices = []
@@ -278,7 +281,10 @@ def translate_batch_text(text_list, target_language, model_provider,
         rpm_limit_translation=rpm_limit_translation,
         max_retries=max_retries,
         timeout=effective_timeout,
+        cancel_check=cancel_check,
     )
+    if cancel_check and cancel_check():
+        return [""] * len(text_list)
     
     # 解析结果
     # 注意：raw_response 是 LLM 返回的整个大字符串
@@ -295,6 +301,8 @@ def translate_batch_text(text_list, target_language, model_provider,
     # 仍然失败才会把原文留给渲染阶段（不会把占位符画进成品图）。
     rounds = max(0, int(item_retries or 0))
     for attempt in range(1, rounds + 1):
+        if cancel_check and cancel_check():
+            break
         failed_positions = [pos for pos, valid_idx in enumerate(valid_indices)
                             if _is_failed_result(final_output[valid_idx])]
         if not failed_positions:
@@ -302,7 +310,8 @@ def translate_batch_text(text_list, target_language, model_provider,
         logger.warning("批量翻译有 %d/%d 条失败，开始第 %d/%d 轮逐条重试",
                        len(failed_positions), len(valid_texts), attempt, rounds)
         if attempt > 1:
-            time.sleep(min(2.0 * attempt, 6.0))      # 第二轮起稍微等一下，避免连续打服务
+            if interruptible_sleep(min(2.0 * attempt, 6.0), cancel_check):
+                break
         recovered = 0
         if batch_retry and len(failed_positions) > 1:
             retry_texts = [valid_texts[pos] for pos in failed_positions]
@@ -319,7 +328,10 @@ def translate_batch_text(text_list, target_language, model_provider,
                 rpm_limit_translation=rpm_limit_translation,
                 max_retries=max(1, int(max_retries)),
                 timeout=effective_timeout,
+                cancel_check=cancel_check,
             )
+            if cancel_check and cancel_check():
+                break
             retry_parsed = _parse_batch_response(retry_raw, len(retry_texts))
             for pos, cand in zip(failed_positions, retry_parsed):
                 if not _is_failed_result(cand):
@@ -327,6 +339,8 @@ def translate_batch_text(text_list, target_language, model_provider,
                     recovered += 1
         else:
             for pos in failed_positions:
+                if cancel_check and cancel_check():
+                    break
                 single = translate_single_text(
                     valid_texts[pos],
                     target_language,
@@ -338,7 +352,10 @@ def translate_batch_text(text_list, target_language, model_provider,
                     custom_base_url=custom_base_url,
                     rpm_limit_translation=rpm_limit_translation,
                     max_retries=max(1, int(max_retries)),
+                    cancel_check=cancel_check,
                 )
+                if cancel_check and cancel_check():
+                    break
                 if _is_failed_result(single):
                     continue
                 if len(_BATCH_TAG_RE.findall(str(single))) >= 2:
@@ -349,6 +366,8 @@ def translate_batch_text(text_list, target_language, model_provider,
                     final_output[valid_indices[pos]] = cleaned_single
                     recovered += 1
         logger.info("第 %d 轮逐条重试完成：恢复 %d 条", attempt, recovered)
+        if cancel_check and cancel_check():
+            break
         if recovered == 0:
             break        # 一条都没救回来，再试也是浪费
         if recovered == len(failed_positions):
@@ -452,8 +471,9 @@ def translate_batch_stream(text_list, target_language, model_provider,
             rpm_limit_translation=rpm_limit_translation,
             max_retries=max_retries, glossary=glossary,
             item_retries=item_retries, batch_retry=True, timeout=timeout,
+            cancel_check=cancel_check,
         )
-        if on_item is not None:
+        if on_item is not None and not (cancel_check and cancel_check()):
             for idx in valid_indices:
                 on_item(idx, results[idx])
         return results
@@ -513,17 +533,22 @@ def translate_batch_stream(text_list, target_language, model_provider,
 
         try:
             if rpm_limit_translation and rpm_limit_translation > 0:
-                _limiter.acquire()
+                if not _limiter.acquire(cancel_check=cancel_check):
+                    return final_output
             adapter.translate_text_stream(
                 request, ctx,
                 on_delta=_on_delta,
                 on_thinking=on_thinking,
                 cancel_check=cancel_check,
             )
+            if cancel_check and cancel_check():
+                return final_output
             for vpos, text in parser.finish():
                 _deliver(vpos, text)
             break
         except Exception as e:      # noqa: BLE001
+            if cancel_check and cancel_check():
+                return final_output
             # 即使流中途断开，也先收割已流出的完整条目
             for vpos, text in parser.finish():
                 _deliver(vpos, text)
@@ -536,7 +561,8 @@ def translate_batch_stream(text_list, target_language, model_provider,
             )
             delay = _retry_policy.delay_for(attempt, retry_after)
             logger.info("等待 %.1fs 后重试流式批量翻译", delay)
-            time.sleep(delay)
+            if interruptible_sleep(delay, cancel_check):
+                return final_output
 
     # 如有漏翻条目，合并补发一次小批量（节省 RPM）
     rounds = max(0, int(item_retries or 0))
@@ -563,7 +589,10 @@ def translate_batch_stream(text_list, target_language, model_provider,
             rpm_limit_translation=rpm_limit_translation,
             max_retries=max(1, int(max_retries)),
             timeout=float(timeout or 90.0),
+            cancel_check=cancel_check,
         )
+        if cancel_check and cancel_check():
+            break
         retry_parsed = _parse_batch_response(retry_raw, len(retry_texts))
         recovered = 0
         for pos, cand in zip(failed_positions, retry_parsed):
@@ -581,7 +610,8 @@ def translate_single_text(text, target_language, model_provider,
                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
                           timeout: float = None,
-                          proxy: str = None):
+                          proxy: str = None,
+                          cancel_check=None):
     """
     使用指定的大模型翻译单段文本。
 
@@ -590,6 +620,8 @@ def translate_single_text(text, target_language, model_provider,
     """
     if not text or not text.strip():
         return ""
+    if cancel_check and cancel_check():
+        return "【翻译失败】已取消"
 
     if prompt_content is None:
         # 根据是否使用 JSON 格式选择默认提示词
@@ -631,18 +663,27 @@ def translate_single_text(text, target_language, model_provider,
                           model=model_name or spec.default_model,
                           target_language=target_language,
                           timeout=float(timeout) if timeout is not None else 60.0)
-    extra = {"proxy": proxy} if proxy else {}
+    extra = {}
+    if proxy:
+        extra["proxy"] = proxy
+    if cancel_check is not None:
+        extra["cancel_check"] = cancel_check
     ctx = RequestContext(api_key=api_key or "",
                          base_url=custom_base_url or spec.default_base_url,
                          policy=_http_policy, session=_http_session,
                          extra=extra)
 
     while retry_count < max_retries:
+        if cancel_check and cancel_check():
+            return "【翻译失败】已取消"
         try:
             if rpm_limit_translation and rpm_limit_translation > 0:
-                _limiter.acquire()
+                if not _limiter.acquire(cancel_check=cancel_check):
+                    return "【翻译失败】已取消"
 
             translated_text = adapter.translate_text(request, ctx)
+            if cancel_check and cancel_check():
+                return "【翻译失败】已取消"
 
             # 解析JSON格式（如果需要）
             if use_json_format:
@@ -651,6 +692,8 @@ def translate_single_text(text, target_language, model_provider,
             return translated_text
 
         except Exception as e:
+            if cancel_check and cancel_check():
+                return "【翻译失败】已取消"
             retry_count += 1
             # If checking connection (max_retries=0), raise immediately or return error
             if max_retries <= 0:
@@ -665,7 +708,8 @@ def translate_single_text(text, target_language, model_provider,
                                             if getattr(e, "response", None) is not None else None)
             delay = _retry_policy.delay_for(retry_count, retry_after)
             logger.info("等待 %.1fs 后重试", delay)
-            time.sleep(delay)
+            if interruptible_sleep(delay, cancel_check):
+                return "【翻译失败】已取消"
 
     return translated_text
 
@@ -788,8 +832,11 @@ def is_dedicated_glossary_search_enabled() -> bool:
     return bool((saber_config.glossary_model_name or "").strip())
 
 
-def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: float = 60.0) -> str:
+def run_glossary_llm_call(system_prompt: str, user_prompt: str, *,
+                          timeout: float = 60.0, cancel_check=None) -> str:
     """执行一次术语提取/联网查译名请求：若启用了独立术语 API 则优先使用（不占用主翻译 RPM），否则沿用主翻译 API。"""
+    if cancel_check and cancel_check():
+        return ""
     from .config import config as saber_config
 
     use_dedicated = False
@@ -841,5 +888,6 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: floa
         max_retries=1,
         timeout=timeout,
         proxy=proxy,
+        cancel_check=cancel_check,
     )
     return "" if _is_failed_result(raw) else raw

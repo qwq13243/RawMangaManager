@@ -145,6 +145,8 @@ class WorkerThread(JobThread):
             self.error_signal.emit(message)
             return JobResult.failed(message)
         chapters = scraper.get_chapters(url)
+        if ctx.cancelled:
+            return JobResult(ok=False, summary="已取消")
         self.finished_signal.emit({"type": "chapters", "data": chapters, "source": source_key})
         return JobResult(ok=True, summary=f"{title or url} 共 {len(chapters)} 章",
                          details={"count": len(chapters)})
@@ -359,6 +361,8 @@ class BatchUpdateWorker(JobThread):
                         url = canonical
 
                 chapters = scraper.get_chapters(url)
+                if ctx.cancelled:
+                    break
                 if chapters:
                     report = db.save_chapters(manga_id, chapters, source)
                     if report.errors:

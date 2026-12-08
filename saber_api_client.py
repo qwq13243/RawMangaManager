@@ -40,14 +40,22 @@ class TranslationWorker(JobThread):
         return JobResult(ok=True, summary=f"翻译结束（{len(self.tasks or [])} 章）")
 
     def _run_tasks(self, ctx):
-        # Initialize pipeline in the thread to ensure thread safety with Qt/CUDA if applicable
+        # 复用进程级共享管线，避免每次新建任务重复把 DBNet/RT-DETR/MangaOCR 副本堆进显存导致爆显存卡机
+        from core.saber.pipeline import get_shared_pipeline, release_gpu_memory
         if self.pipeline is None:
-            from core.saber.pipeline import SaberPipeline
-            self.pipeline = SaberPipeline()
-            
+            self.pipeline = get_shared_pipeline()
+
         total = len(self.tasks)
         from core.saber.config import config as saber_config
         page_retries = saber_config.translate_page_retries
+
+        try:
+            self._run_tasks_body(ctx, total, saber_config, page_retries, release_gpu_memory)
+        finally:
+            release_gpu_memory()
+            self.finished_all.emit()
+
+    def _run_tasks_body(self, ctx, total, saber_config, page_retries, release_gpu_memory):
 
         for i, task in enumerate(self.tasks):
             if ctx.cancelled:
@@ -135,13 +143,26 @@ class TranslationWorker(JobThread):
                                 self.log_signal.emit(f"  - [{img_idx_display}/{total_imgs}] 处理中: {img_name}")
                             else:
                                 self.log_signal.emit(f"  - [{img_idx_display}/{total_imgs}] 第 {attempt}/{attempts} 次重试: {img_name}")
-                            success = self.pipeline.process_image(src_path, dst_path,
-                                                                  glossary=glossary, stats=stats)
+                            try:
+                                success = self.pipeline.process_image(
+                                    src_path, dst_path,
+                                    glossary=glossary, stats=stats,
+                                    cancel_check=lambda: ctx.cancelled,
+                                )
+                            except TypeError:
+                                # 兼容测试桩/自定义 pipeline 未接收 cancel_check 参数的情况
+                                success = self.pipeline.process_image(
+                                    src_path, dst_path,
+                                    glossary=glossary, stats=stats,
+                                )
                         except Exception as error:      # noqa: BLE001
                             success = False
                             stats = {}
                             last_error = f"{type(error).__name__}: {error}"
                             logger.error("Translation error for %s: %s", img_name, error, exc_info=True)
+
+                        if ctx.cancelled:
+                            break
 
                         failed_bubbles = int(stats.get("failed_bubbles") or 0)
                         if success and failed_bubbles == 0 and os.path.isfile(dst_path):
@@ -186,56 +207,64 @@ class TranslationWorker(JobThread):
                                  for disp, src, dst, name, state in pending_pages}
                     pairs = [(src, dst) for _disp, src, dst, _name, _state in pending_pages]
                     self.log_signal.emit(f"  - 已启用低 RPM 限流适配：准备跨页合并处理 {len(pairs)} 页...")
-                    for src_path, dst_path, success, stats in self.pipeline.process_chapter_batch(
+                    batch_gen = self.pipeline.process_chapter_batch(
                         pairs, glossary=glossary,
                         progress_cb=self.log_signal.emit,
                         cancel_check=lambda: ctx.cancelled,
-                    ):
-                        if ctx.cancelled:
-                            break
-                        disp, _dst, img_name, page_state = index_map[src_path]
-                        failed_bubbles = int((stats or {}).get("failed_bubbles") or 0)
-                        if success and failed_bubbles == 0 and os.path.isfile(dst_path):
-                            page_status = "ok"
-                            attempt = 1
-                            last_error = ""
-                            page_state.update({"status": "ok", "attempts": 1,
-                                               "failed_bubbles": 0, "updated": time.time()})
-                            if (stats or {}).get("dialogue_pairs"):
-                                chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
-                            self.log_signal.emit(f"  - [{disp}/{total_imgs}] 完成: {img_name}")
-                        else:
-                            page_status = "partial" if success else "failed"
-                            last_error = f"{failed_bubbles} 个气泡未翻译成功" if failed_bubbles else "处理失败"
-                            page_state.update({"status": page_status, "attempts": 1,
-                                               "failed_bubbles": failed_bubbles, "updated": time.time()})
-                            if int(page_retries) > 0:
-                                self.log_signal.emit(f"  - [{disp}/{total_imgs}] {img_name} 未通过（{last_error}），单页重试...")
-                                page_status, attempt, last_error = _retry_single_page(
-                                    disp, src_path, dst_path, img_name, page_state, start_attempt=2)
-                            else:
+                    )
+                    try:
+                        for src_path, dst_path, success, stats in batch_gen:
+                            if ctx.cancelled:
+                                break
+                            disp, _dst, img_name, page_state = index_map[src_path]
+                            failed_bubbles = int((stats or {}).get("failed_bubbles") or 0)
+                            if success and failed_bubbles == 0 and os.path.isfile(dst_path):
+                                page_status = "ok"
                                 attempt = 1
-                        save_page_states(state_path, _page_states)
-                        if ctx.cancelled:
-                            break
-                        if page_status == "ok":
-                            ok_pages += 1
-                        elif page_status == "partial":
-                            partial_pages += 1
-                            self.log_signal.emit(
-                                f"  - 部分完成: {img_name}（试了 {attempt} 次，{last_error}；"
-                                f"下次运行会自动重试这一页）")
-                        else:
-                            hard_failed += 1
-                            self.log_signal.emit(
-                                f"  - 失败: {img_name}（已重试 {attempt} 次，{last_error or '未知原因'}）")
+                                last_error = ""
+                                page_state.update({"status": "ok", "attempts": 1,
+                                                   "failed_bubbles": 0, "updated": time.time()})
+                                if (stats or {}).get("dialogue_pairs"):
+                                    chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
+                                self.log_signal.emit(f"  - [{disp}/{total_imgs}] 完成: {img_name}")
+                            else:
+                                page_status = "partial" if success else "failed"
+                                last_error = f"{failed_bubbles} 个气泡未翻译成功" if failed_bubbles else "处理失败"
+                                page_state.update({"status": page_status, "attempts": 1,
+                                                   "failed_bubbles": failed_bubbles, "updated": time.time()})
+                                if int(page_retries) > 0 and not ctx.cancelled:
+                                    self.log_signal.emit(f"  - [{disp}/{total_imgs}] {img_name} 未通过（{last_error}），单页重试...")
+                                    page_status, attempt, last_error = _retry_single_page(
+                                        disp, src_path, dst_path, img_name, page_state, start_attempt=2)
+                                else:
+                                    attempt = 1
+                            save_page_states(state_path, _page_states)
+                            if ctx.cancelled:
+                                break
+                            if page_status == "ok":
+                                ok_pages += 1
+                            elif page_status == "partial":
+                                partial_pages += 1
+                                self.log_signal.emit(
+                                    f"  - 部分完成: {img_name}（试了 {attempt} 次，{last_error}；"
+                                    f"下次运行会自动重试这一页）")
+                            else:
+                                hard_failed += 1
+                                self.log_signal.emit(
+                                    f"  - 失败: {img_name}（已重试 {attempt} 次，{last_error or '未知原因'}）")
+                    finally:
+                        close_gen = getattr(batch_gen, "close", None)
+                        if callable(close_gen):
+                            close_gen()
                 else:
-                    for disp, src_path, dst_path, img_name, page_state in pending_pages:
+                    for page_idx, (disp, src_path, dst_path, img_name, page_state) in enumerate(pending_pages, 1):
                         if ctx.cancelled:
                             break
                         page_status, attempt, last_error = _retry_single_page(
                             disp, src_path, dst_path, img_name, page_state, start_attempt=1)
                         save_page_states(state_path, _page_states)
+                        if page_idx % 6 == 0:
+                            release_gpu_memory()
                         if ctx.cancelled:
                             break
                         if page_status == "ok":
@@ -278,7 +307,9 @@ class TranslationWorker(JobThread):
                                 merged_store, g_stats = extract_chapter_glossary_incremental(
                                     chapter_dialogue_pairs,
                                     glossary,
-                                    llm_call=run_glossary_llm_call,
+                                    llm_call=lambda sp, up: run_glossary_llm_call(
+                                        sp, up, cancel_check=lambda: ctx.cancelled
+                                    ),
                                     cancel_check=lambda: ctx.cancelled,
                                 )
                                 added = g_stats.get("added") or []
@@ -293,7 +324,5 @@ class TranslationWorker(JobThread):
                 logger.error(f"Chapter failed {ch_title}: {e}", exc_info=True)
                 if not ctx.cancelled:
                     self.log_signal.emit(f"章节处理错误: {e}")
-                
-        self.finished_all.emit()
 
 

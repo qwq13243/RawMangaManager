@@ -14,6 +14,7 @@ from typing import List, Optional
 
 import requests
 
+from core.ratelimit import CancelWatcher
 from ..base import (
     HealthResult,
     ProviderError,
@@ -152,15 +153,43 @@ class IndexTranslateAdapter:
         }
 
     def translate_text(self, request: TextRequest, ctx: RequestContext) -> str:
+        cancel_check = (ctx.extra or {}).get("cancel_check")
+        if cancel_check and cancel_check():
+            return ""
         url = self._endpoint(ctx)
         timeout = float(request.timeout or 60.0)
-        resp = requests.post(
-            url,
-            headers=self._headers(ctx),
-            json=self._payload(request, stream=False),
-            timeout=(min(15.0, timeout), timeout),
-            proxies=self._proxies(ctx),
-        )
+        session = requests.Session()
+        resp = None
+
+        def _abort():
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:      # noqa: BLE001
+                    pass
+            try:
+                session.close()
+            except Exception:      # noqa: BLE001
+                pass
+
+        try:
+            with CancelWatcher(cancel_check, _abort):
+                resp = session.post(
+                    url,
+                    headers=self._headers(ctx),
+                    json=self._payload(request, stream=False),
+                    timeout=(min(15.0, timeout), timeout),
+                    proxies=self._proxies(ctx),
+                )
+        except Exception:
+            if cancel_check and cancel_check():
+                return ""
+            raise
+        finally:
+            _abort()
+
+        if cancel_check and cancel_check():
+            return ""
         if resp.status_code != 200:
             raise ProviderError(f"Index-Translate 返回 HTTP {resp.status_code}: {resp.text[:200]}")
         data = resp.json()
@@ -181,60 +210,80 @@ class IndexTranslateAdapter:
         on_thinking=None,
         cancel_check=None,
     ) -> str:
+        cancel_check = cancel_check or (ctx.extra or {}).get("cancel_check")
+        if cancel_check and cancel_check():
+            return ""
         url = self._endpoint(ctx)
         timeout = float(request.timeout or 90.0)
-        resp = requests.post(
-            url,
-            headers=self._headers(ctx),
-            json=self._payload(request, stream=True),
-            timeout=(min(15.0, timeout), timeout),
-            proxies=self._proxies(ctx),
-            stream=True,
-        )
-        if resp.status_code != 200:
-            body = ""
+        session = requests.Session()
+        resp = None
+
+        def _abort():
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:      # noqa: BLE001
+                    pass
             try:
-                body = resp.text[:200]
+                session.close()
             except Exception:      # noqa: BLE001
                 pass
-            resp.close()
-            raise ProviderError(f"Index-Translate 流式返回 HTTP {resp.status_code}: {body}")
 
         chunks: List[str] = []
         notified_thinking = False
         try:
-            for raw_line in resp.iter_lines(decode_unicode=True):
-                if cancel_check and cancel_check():
-                    break
-                if not raw_line:
-                    continue
-                line = raw_line.strip()
-                if not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(chunk, dict):
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                reasoning = delta.get("reasoning_content") or ""
-                if reasoning and not notified_thinking and on_thinking is not None:
-                    notified_thinking = True
-                    on_thinking()
-                piece = delta.get("content") or ""
-                if piece:
-                    chunks.append(piece)
-                    if on_delta is not None:
-                        on_delta(piece)
+            with CancelWatcher(cancel_check, _abort):
+                resp = session.post(
+                    url,
+                    headers=self._headers(ctx),
+                    json=self._payload(request, stream=True),
+                    timeout=(min(15.0, timeout), timeout),
+                    proxies=self._proxies(ctx),
+                    stream=True,
+                )
+                if resp.status_code != 200:
+                    body = ""
+                    try:
+                        body = resp.text[:200]
+                    except Exception:      # noqa: BLE001
+                        pass
+                    raise ProviderError(f"Index-Translate 流式返回 HTTP {resp.status_code}: {body}")
+
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if cancel_check and cancel_check():
+                        break
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or ""
+                    if reasoning and not notified_thinking and on_thinking is not None:
+                        notified_thinking = True
+                        on_thinking()
+                    piece = delta.get("content") or ""
+                    if piece:
+                        chunks.append(piece)
+                        if on_delta is not None:
+                            on_delta(piece)
+        except Exception:
+            if not (cancel_check and cancel_check()):
+                raise
         finally:
-            resp.close()
+            _abort()
 
         result = _strip_think("".join(chunks))
         if not result and not (cancel_check and cancel_check()):

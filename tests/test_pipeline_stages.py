@@ -410,6 +410,108 @@ def test_connected_double_bubble_not_merged():
     assert len(blocks_wall) == 2, f"中间存在气泡黑边隔墙时不应合并，实际 {len(blocks_wall)}"
 
 
+def test_process_chapter_batch_cancels_fast_and_releases_page_memory():
+    import threading
+    import time
+    from unittest.mock import patch
+    from core.saber import pipeline as pipeline_mod
+    from core.saber.stages import FunctionStage
+
+    captured_ctxs = []
+    mask_started = threading.Event()
+    cancelled = threading.Event()
+
+    def _detect_fn(ctx, plan):
+        captured_ctxs.append(ctx)
+        ctx.blocks = [_Block((10, 10, 80, 60))]
+        ctx.det_mask = "dummy_mask"
+        return ctx
+
+    def _ocr_fn(ctx, plan):
+        for b in ctx.blocks:
+            b.original_text = "こんにちは"
+        return ctx
+
+    def _mask_fn(ctx, plan):
+        mask_started.set()
+        ctx.cache["inpainted"] = ctx.image
+        return ctx
+
+    def _render_fn(ctx, plan):
+        ctx.cache["final"] = ctx.image
+        return ctx
+
+    pipe = pipeline_mod.SaberPipeline.__new__(pipeline_mod.SaberPipeline)
+    pipe.detector = None
+    pipe.ocr = None
+    pipe.runner = PipelineRunner([
+        FunctionStage("detect", _detect_fn),
+        FunctionStage("ocr", _ocr_fn),
+        FunctionStage("translate", lambda c, p: c),
+        FunctionStage("mask", _mask_fn),
+        FunctionStage("render", _render_fn),
+    ])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pairs = []
+        for idx in range(4):
+            src = os.path.join(tmp, f"p{idx}.png")
+            dst = os.path.join(tmp, f"out_{idx}.png")
+            Image.new("RGB", (120, 120), (255, 255, 255)).save(src)
+            pairs.append((src, dst))
+
+        def _fake_stream(texts, **kwargs):
+            cancel_cb = kwargs.get("cancel_check")
+            # 模拟慢响应：取消后应立刻返回
+            for _ in range(80):
+                if cancel_cb and cancel_cb():
+                    return ["【翻译失败】"] * len(texts)
+                time.sleep(0.05)
+            return ["你好"] * len(texts)
+
+        threading.Timer(0.12, cancelled.set).start()
+        t0 = time.monotonic()
+        with patch.object(pipeline_mod, "translate_batch_stream", side_effect=_fake_stream):
+            outcomes = list(pipe.process_chapter_batch(
+                pairs,
+                max_pages_per_batch=4,
+                cancel_check=cancelled.is_set,
+            ))
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.8, f"批量流式翻译取消应在 <0.8s 内完成，实际 {elapsed:.2f}s"
+        assert len(outcomes) == 0, f"取消后不应再继续渲染剩余页面，实际 {outcomes}"
+        assert captured_ctxs, "至少应完成前置 detect/ocr"
+        for pctx in captured_ctxs:
+            assert pctx.image is None and pctx.det_mask is None and not pctx.cache, \
+                "取消/结束后必须立刻释放所有 PageContext 持有的全分辨率图像与缓存"
+
+
+def test_pipeline_runner_stops_between_stages_on_cancel():
+    from core.saber.stages import FunctionStage
+
+    visited = []
+    flag = {"stop": False}
+
+    def _stage_a(ctx, plan):
+        visited.append("detect")
+        flag["stop"] = True
+        return ctx
+
+    def _stage_b(ctx, plan):
+        visited.append("ocr")
+        return ctx
+
+    runner = PipelineRunner([
+        FunctionStage("detect", _stage_a),
+        FunctionStage("ocr", _stage_b),
+    ])
+    ctx = PageContext(image=Image.new("RGB", (64, 64), (255, 255, 255)))
+    res = runner.run_page(ctx, StagePlan(enabled=("detect", "ocr")), cancel_check=lambda: flag["stop"])
+    assert not res.ok and res.cache.get("cancelled") is True
+    assert visited == ["detect"], f"取消后不应继续跑下一个 stage: {visited}"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

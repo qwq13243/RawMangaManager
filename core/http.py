@@ -21,6 +21,8 @@ import truststore
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from core.ratelimit import CancelWatcher
+
 logger = logging.getLogger("manga.http")
 
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -127,12 +129,13 @@ def _read_bytes(response: requests.Response, limit: int, cancelled=None) -> byte
     if content_length > limit:
         raise ValueError(f"文件过大（{content_length} 字节）")
     result = bytearray()
-    for chunk in response.iter_content(64 * 1024):
-        if cancelled and cancelled():
-            raise requests.RequestException("已取消")
-        if len(result) + len(chunk) > limit:
-            raise ValueError(f"文件超过上限 {limit} 字节")
-        result.extend(chunk)
+    with CancelWatcher(cancelled, response.close):
+        for chunk in response.iter_content(64 * 1024):
+            if cancelled and cancelled():
+                raise requests.RequestException("已取消")
+            if len(result) + len(chunk) > limit:
+                raise ValueError(f"文件超过上限 {limit} 字节")
+            result.extend(chunk)
     return bytes(result)
 
 

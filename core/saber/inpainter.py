@@ -11,6 +11,10 @@ logger = logging.getLogger("SaberInpainter")
 
 DEFAULT_FILL_COLOR = (255, 255, 255)
 
+
+def _debug_images_enabled() -> bool:
+    return os.environ.get("MANGA_DEBUG_IMAGES", "0") == "1"
+
 def _estimate_fill_color(img_np, mask_np, x1, y1, x2, y2):
     x1 = max(0, int(x1))
     y1 = max(0, int(y1))
@@ -111,11 +115,12 @@ def create_bubble_mask(image_size, bubble_coords, bubble_polygons=None):
             kernel = np.ones((3, 3), np.uint8)
             mask = cv2.erode(mask, kernel, iterations=1)
 
-    try:
-        debug_dir = get_debug_dir("inpainting_masks")
-        cv2.imwrite(os.path.join(debug_dir, "bubble_mask_core.png"), mask)
-    except Exception as save_e:
-        logger.warning(f"保存修复掩码调试图像失败: {save_e}")
+    if _debug_images_enabled():
+        try:
+            debug_dir = get_debug_dir("inpainting_masks")
+            cv2.imwrite(os.path.join(debug_dir, "bubble_mask_core.png"), mask)
+        except Exception as save_e:
+            logger.warning(f"保存修复掩码调试图像失败: {save_e}")
 
     return mask
 
@@ -216,12 +221,13 @@ def inpaint_bubbles(image_pil, bubble_coords, method='solid', fill_color=DEFAULT
             bubble_mask_np = 255 - dilated
             logger.debug(f"掩膜膨胀: {mask_dilate_size}px")
         
-        # 保存自动掩膜调试图像
-        try:
-            debug_dir = get_debug_dir("inpainting_masks")
-            cv2.imwrite(os.path.join(debug_dir, "auto_mask_before_user.png"), bubble_mask_np)
-        except Exception as save_e:
-            logger.debug(f"保存自动掩膜调试图像失败: {save_e}")
+        # 保存自动掩膜调试图像（仅在显式开启 MANGA_DEBUG_IMAGES=1 时落盘，避免 200 页单行本反复写数百张大图）
+        if _debug_images_enabled():
+            try:
+                debug_dir = get_debug_dir("inpainting_masks")
+                cv2.imwrite(os.path.join(debug_dir, "auto_mask_before_user.png"), bubble_mask_np)
+            except Exception as save_e:
+                logger.debug(f"保存自动掩膜调试图像失败: {save_e}")
     else:
         # 使用坐标/多边形生成掩膜
         bubble_mask_np = create_bubble_mask(image_size, bubble_coords, bubble_polygons)
@@ -243,11 +249,12 @@ def inpaint_bubbles(image_pil, bubble_coords, method='solid', fill_color=DEFAULT
         bubble_mask_np[user_preserve_mask] = 255
         
         # 保存最终掩膜调试图像
-        try:
-            debug_dir = get_debug_dir("inpainting_masks")
-            cv2.imwrite(os.path.join(debug_dir, "final_mask_with_user.png"), bubble_mask_np)
-        except Exception as save_e:
-            logger.debug(f"保存最终掩膜调试图像失败: {save_e}")
+        if _debug_images_enabled():
+            try:
+                debug_dir = get_debug_dir("inpainting_masks")
+                cv2.imwrite(os.path.join(debug_dir, "final_mask_with_user.png"), bubble_mask_np)
+            except Exception as save_e:
+                logger.debug(f"保存最终掩膜调试图像失败: {save_e}")
     
     bubble_mask_pil = Image.fromarray(bubble_mask_np)
 
@@ -344,14 +351,15 @@ def inpaint_bubbles(image_pil, bubble_coords, method='solid', fill_color=DEFAULT
              result_img = image_pil.copy()
              clean_background = None
 
-    # 保存调试图像
-    try:
-        debug_dir = get_debug_dir("inpainting_results")
-        final_method = method if inpainting_successful else 'solid_fallback'
-        result_img.save(os.path.join(debug_dir, f"inpainted_result_{final_method}.png"))
-        if clean_background:
-            clean_background.save(os.path.join(debug_dir, f"clean_background_{final_method}.png"))
-    except Exception as save_e:
-        logger.warning(f"保存修复结果调试图像失败: {save_e}")
+    # 保存调试图像（默认关闭，仅调试开启）
+    if _debug_images_enabled():
+        try:
+            debug_dir = get_debug_dir("inpainting_results")
+            final_method = method if inpainting_successful else 'solid_fallback'
+            result_img.save(os.path.join(debug_dir, f"inpainted_result_{final_method}.png"))
+            if clean_background:
+                clean_background.save(os.path.join(debug_dir, f"clean_background_{final_method}.png"))
+        except Exception as save_e:
+            logger.warning(f"保存修复结果调试图像失败: {save_e}")
 
     return result_img, clean_background

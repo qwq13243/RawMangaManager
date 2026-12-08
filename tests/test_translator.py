@@ -491,6 +491,92 @@ def test_index_translate_adapter_protocol_and_prompt():
     assert adapter.list_models(RequestContext()) == INDEX_TRANSLATE_MODELS
 
 
+def test_rate_limiter_and_cancel_watcher_abort_immediately():
+    import threading
+    from core.ratelimit import CancelWatcher, RateLimiter, interruptible_sleep
+
+    # 1. RateLimiter 在 1 RPM 限流窗口下被取消应立刻返回 False（无需苦等 60 秒）
+    limiter = RateLimiter(rate_per_minute=1)
+    assert limiter.acquire() is True
+    cancelled = threading.Event()
+    threading.Timer(0.08, cancelled.set).start()
+    t0 = time.monotonic()
+    ok = limiter.acquire(cancel_check=cancelled.is_set)
+    elapsed = time.monotonic() - t0
+    assert ok is False, "取消时 RateLimiter.acquire 应返回 False"
+    assert elapsed < 0.6, f"RateLimiter 取消耗时过长: {elapsed:.2f}s"
+
+    # 2. interruptible_sleep 应及时唤醒
+    cancelled2 = threading.Event()
+    threading.Timer(0.06, cancelled2.set).start()
+    t1 = time.monotonic()
+    assert interruptible_sleep(10.0, cancelled2.is_set) is True
+    assert time.monotonic() - t1 < 0.5
+
+    # 3. CancelWatcher 应在阻塞等待期间立即触发 on_cancel 回调
+    cancelled3 = threading.Event()
+    unblock = threading.Event()
+    fired = []
+    threading.Timer(0.06, cancelled3.set).start()
+    t2 = time.monotonic()
+    with CancelWatcher(cancelled3.is_set, lambda: (fired.append(True), unblock.set()), interval=0.02):
+        unblock.wait(timeout=3.0)
+    assert fired == [True]
+    assert time.monotonic() - t2 < 0.5
+
+
+def test_translate_batch_and_stream_abort_fast_on_cancel():
+    import threading
+    from core.saber import translator as mod
+
+    calls = []
+    cancelled = threading.Event()
+
+    class _SlowFailAdapter:
+        def translate_text(self, request, ctx):
+            calls.append("single")
+            # 第一次返回失败后触发取消，验证后续 item_retries 与退避全部立刻跳过
+            cancelled.set()
+            return "【翻译失败】"
+
+        def translate_text_stream(self, request, ctx, *, on_delta=None, on_thinking=None, cancel_check=None):
+            calls.append("stream")
+            for _ in range(50):
+                if cancel_check and cancel_check():
+                    return ""
+                time.sleep(0.05)
+            return "[[0]]不应该等到这里"
+
+    spec = ProviderSpec(key="_test_fast_cancel", label="FastCancelStub")
+    registry.register(spec, lambda s: _SlowFailAdapter())
+    try:
+        # 批量模式：item_retries=3 但在首次请求中取消，应立刻退出而不逐条补发
+        t0 = time.monotonic()
+        mod.translate_batch_text(
+            ["テスト1", "テスト2", "テスト3"], "zh", "_test_fast_cancel",
+            rpm_limit_translation=0, max_retries=3, item_retries=3,
+            cancel_check=cancelled.is_set,
+        )
+        assert time.monotonic() - t0 < 0.5
+        assert calls == ["single"], f"取消后不应再继续逐条重试: {calls}"
+
+        # 流式模式：流进行到 0.08s 时取消，应在 < 0.5s 内中断且不触发补发
+        calls.clear()
+        cancelled.clear()
+        threading.Timer(0.08, cancelled.set).start()
+        t1 = time.monotonic()
+        mod.translate_batch_stream(
+            ["テスト1", "テスト2"], "zh", "_test_fast_cancel",
+            rpm_limit_translation=0, max_retries=3, item_retries=2,
+            cancel_check=cancelled.is_set,
+        )
+        assert time.monotonic() - t1 < 0.6
+        assert calls == ["stream"], f"流式取消后不应触发补发重试: {calls}"
+    finally:
+        registry._specs.pop("_test_fast_cancel", None)
+        registry._factories.pop("_test_fast_cancel", None)
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

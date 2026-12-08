@@ -499,6 +499,8 @@ class LamaFourier(nn.Module):
 _lama_model_instance = None
 _lama_model_device = None
 _lama_seen_gpu_shapes = set()
+_lama_infer_count = 0
+LAMA_MAX_SIDE = 2048
 
 def is_lama_mpe_available():
     model_path = resource_path("models/lama/inpainting_lama_mpe.ckpt")
@@ -515,15 +517,6 @@ def load_lama_mpe_model(device):
         raise FileNotFoundError(f"Model file not found: {model_path}")
     
     logger.info(f"Loading LAMA MPE model from {model_path} to {device}")
-    
-    # 初始化模型
-    model = LamaFourier(use_mpe=False) # MPE is disabled in inference for simplicity or speed if not needed, or check if checkpoint has it
-    # Wait, if checkpoint has MPE weights, we should enable it.
-    # Usually standard LAMA (big-lama) does not use MPE. 
-    # But this file is called lama_mpe_interface. Let's assume use_mpe=False for standard big-lama compatibility or check state_dict.
-    # However, the class name suggests MPE support.
-    # Let's try to load state dict and see.
-    
     checkpoint = torch.load(model_path, map_location='cpu')
     if 'state_dict' in checkpoint:
         state_dict = checkpoint['state_dict']
@@ -577,19 +570,45 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
     Returns:
         HxWx3 uint8
     """
+    global _lama_infer_count
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
+
     try:
         model = load_lama_mpe_model(device)
     except Exception as e:
         logger.error(f"Failed to load LAMA model: {e}")
         return None
 
+    # 超大图（如 4K 单行本跨页/扫描页）限制 LaMa 推理最长边 <= LAMA_MAX_SIDE，
+    # 防止 FP32 FFC/FFT 卷积单页吃掉 8-12GB 显存拖垮系统；非遮罩区域仍100%保留原图无损像素。
+    orig_image_np = image_np
+    orig_mask_np = mask_np
+    orig_h, orig_w = orig_image_np.shape[:2]
+    work_image_np = orig_image_np
+    work_mask_np = orig_mask_np
+    resized_for_lama = False
+    if not disable_resize and max(orig_h, orig_w) > LAMA_MAX_SIDE:
+        scale = LAMA_MAX_SIDE / float(max(orig_h, orig_w))
+        new_w = max(32, int(round(orig_w * scale)))
+        new_h = max(32, int(round(orig_h * scale)))
+        work_image_np = cv2.resize(orig_image_np, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        work_mask_np = cv2.resize(orig_mask_np, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+        work_mask_np = np.where(work_mask_np > 127, 255, 0).astype(np.uint8)
+        resized_for_lama = True
+        logger.debug("LaMa 推理缩放 %dx%d -> %dx%d（非遮罩区保持原图无损）",
+                     orig_w, orig_h, new_w, new_h)
+
+    img = None
+    mask = None
+    mask_blend = None
+    prediction = None
+    new_shape_seen = False
+
     # Preprocess
     try:
-        img = torch.from_numpy(image_np).float().div(255.)
-        mask = torch.from_numpy(mask_np).float().div(255.)
-        
+        img = torch.from_numpy(work_image_np).float().div(255.)
+        mask = torch.from_numpy(work_mask_np).float().div(255.)
+
         if len(img.shape) == 3:
             img = img.permute(2, 0, 1).unsqueeze(0) # B, C, H, W
         if len(mask.shape) == 2:
@@ -597,17 +616,11 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
         elif len(mask.shape) == 3:
             mask = mask.permute(2, 0, 1).unsqueeze(0)
 
-        # Resize to multiple of 8
-        # NOTE: LFU blocks require features to be splittable by 2.
-        # The network has 3 downsampling layers (factor 8).
-        # If using LFU, we might need factor 16 or 32 depending on implementation details.
-        # Standard LAMA uses 8. If LFU fails with "size mismatch", it means the feature map size is odd.
-        # Let's try 32 to be very safe and cover high downsampling factors.
         align_factor = 32
         h, w = img.shape[2:]
         pad_h = (align_factor - h % align_factor) % align_factor
         pad_w = (align_factor - w % align_factor) % align_factor
-        
+
         if pad_h > 0 or pad_w > 0:
             img = F.pad(img, (0, pad_w, 0, pad_h), mode='reflect')
             mask = F.pad(mask, (0, pad_w, 0, pad_h), mode='reflect')
@@ -623,31 +636,34 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
     try:
         padded_shape = (int(img.shape[2]), int(img.shape[3]))
         if device.type == "cuda" and padded_shape not in _lama_seen_gpu_shapes:
+            new_shape_seen = True
             logger.info("LaMa 首次处理分辨率 %dx%d，GPU 正在编译缓存算子（仅首次稍慢，后续约 0.3s）...",
                         padded_shape[1], padded_shape[0])
         with torch.no_grad():
-            # MPE logic if needed
             rel_pos, direct = None, None
-            # prediction = model(img, mask, rel_pos, direct)
             prediction = _run_lama_inference(model, img, mask, rel_pos, direct)
         if device.type == "cuda":
             _lama_seen_gpu_shapes.add(padded_shape)
-            
-            # Debug check for black image
+            _lama_infer_count += 1
             if prediction.max() <= 0:
-                 logger.warning(f"LAMA raw prediction max value is {prediction.max()}. Model might be outputting zeros.")
-            
+                logger.warning(f"LAMA raw prediction max value is {prediction.max()}. Model might be outputting zeros.")
+
     except RuntimeError as e:
         if "cuda" in str(device).lower() and ("out of memory" in str(e).lower() or "cublas" in str(e).lower() or "cudnn" in str(e).lower()):
             logger.warning(f"CUDA error ({e}), switching to CPU...")
             try:
+                img_cpu_tmp = img.detach().cpu()
+                mask_cpu_tmp = mask.detach().cpu()
+                del img, mask, mask_blend
+                img = mask = mask_blend = None
                 torch.cuda.empty_cache()
                 device = torch.device("cpu")
                 model = load_lama_mpe_model(device) # Reload on CPU
-                img = img.to(device)
-                mask = mask.to(device)
+                img = img_cpu_tmp.to(device)
+                mask = mask_cpu_tmp.to(device)
+                mask_blend = mask
                 with torch.no_grad():
-                    prediction = _run_lama_inference(model, img, mask, rel_pos, direct)
+                    prediction = _run_lama_inference(model, img, mask, None, None)
             except Exception as e2:
                 logger.error(f"LAMA inference failed on CPU fallback: {e2}")
                 return None
@@ -669,19 +685,33 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
         # Unpad
         if pad_h > 0 or pad_w > 0:
             prediction = prediction[:, :, :h, :w]
-            
+
         prediction = torch.nan_to_num(prediction, nan=0.0, posinf=1.0, neginf=0.0)
         prediction = torch.clamp(prediction, 0, 1)
-        
+
         # To numpy
-        prediction = prediction.squeeze(0).permute(1, 2, 0).numpy()
-        prediction = np.clip(np.rint(prediction * 255.0), 0, 255).astype(np.uint8)
-        
-        # Debug check for black image
-        if np.mean(prediction) < 1.0:
-             logger.warning(f"LAMA processed prediction mean value is {np.mean(prediction)}. Max is {np.max(prediction)}.")
-        
-        return prediction
+        prediction_np = prediction.squeeze(0).permute(1, 2, 0).numpy()
+        prediction_np = np.clip(np.rint(prediction_np * 255.0), 0, 255).astype(np.uint8)
+
+        if resized_for_lama:
+            upscaled = cv2.resize(prediction_np, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
+            hole = (orig_mask_np > 127)
+            if hole.ndim == 2:
+                hole = hole[:, :, None]
+            prediction_np = np.where(hole, upscaled, orig_image_np)
+
+        if np.mean(prediction_np) < 1.0:
+            logger.warning(f"LAMA processed prediction mean value is {np.mean(prediction_np)}. Max is {np.max(prediction_np)}.")
+
+        return prediction_np
     except Exception as e:
         logger.error(f"LAMA postprocessing failed: {e}")
         return None
+    finally:
+        # 显式释放 GPU 临时张量，并定期清理 ROCm/CUDA 缓存块，防止 200 页单行本显存碎片溢出到系统共享内存拖卡整机
+        del img, mask, mask_blend, prediction
+        if device.type == "cuda" and (new_shape_seen or (_lama_infer_count % 4 == 0)):
+            try:
+                torch.cuda.empty_cache()
+            except Exception:      # noqa: BLE001
+                pass

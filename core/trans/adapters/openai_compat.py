@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
+from core.ratelimit import CancelWatcher
 from core.saber.openai_helpers import create_openai_client
 from ..base import (DEFAULT_SYSTEM_PROMPT, HealthResult, ProviderError, ProviderSpec,
                     RequestContext, TextRequest, strip_base_url)
@@ -78,16 +79,39 @@ class OpenAiCompatAdapter:
 
     # ---------- ProviderAdapter ----------
     def translate_text(self, request: TextRequest, ctx: RequestContext) -> str:
+        cancel_check = (ctx.extra or {}).get("cancel_check")
+        if cancel_check and cancel_check():
+            return ""
         client = self._client(request, ctx)
         kwargs = {}
         temperature = request.temperature if request.temperature is not None else self.temperature
         if temperature is not None and self.spec.capabilities.supports_temperature:
             kwargs["temperature"] = temperature
-        response = client.chat.completions.create(
-            model=request.model or self.spec.default_model,
-            messages=request.messages(self.default_prompt),
-            **kwargs,
-        )
+
+        def _close_client():
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:      # noqa: BLE001
+                    pass
+
+        try:
+            with CancelWatcher(cancel_check, _close_client):
+                response = client.chat.completions.create(
+                    model=request.model or self.spec.default_model,
+                    messages=request.messages(self.default_prompt),
+                    **kwargs,
+                )
+        except Exception:
+            if cancel_check and cancel_check():
+                return ""
+            raise
+        finally:
+            _close_client()
+
+        if cancel_check and cancel_check():
+            return ""
         choices = getattr(response, "choices", None) or []
         if not choices:
             raise ProviderError(f"{self.spec.label} 返回空结果")
@@ -99,45 +123,64 @@ class OpenAiCompatAdapter:
     def translate_text_stream(self, request: TextRequest, ctx: RequestContext, *,
                               on_delta=None, on_thinking=None, cancel_check=None) -> str:
         """流式调用 chat/completions，逐块回调正文增量，避免大批量响应长时间静默超时。"""
+        cancel_check = cancel_check or (ctx.extra or {}).get("cancel_check")
+        if cancel_check and cancel_check():
+            return ""
         client = self._client(request, ctx)
         kwargs = {}
         temperature = request.temperature if request.temperature is not None else self.temperature
         if temperature is not None and self.spec.capabilities.supports_temperature:
             kwargs["temperature"] = temperature
-        stream = client.chat.completions.create(
-            model=request.model or self.spec.default_model,
-            messages=request.messages(self.default_prompt),
-            stream=True,
-            **kwargs,
-        )
+        stream = None
+
+        def _abort():
+            if stream is not None:
+                close_stream = getattr(stream, "close", None)
+                if callable(close_stream):
+                    try:
+                        close_stream()
+                    except Exception:      # noqa: BLE001
+                        pass
+            close_client = getattr(client, "close", None)
+            if callable(close_client):
+                try:
+                    close_client()
+                except Exception:      # noqa: BLE001
+                    pass
+
         chunks: List[str] = []
         notified_thinking = False
         try:
-            for chunk in stream:
-                if cancel_check and cancel_check():
-                    break
-                choices = getattr(chunk, "choices", None) or []
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                if delta is None:
-                    continue
-                reasoning = getattr(delta, "reasoning_content", None) or ""
-                if reasoning and not notified_thinking and on_thinking is not None:
-                    notified_thinking = True
-                    on_thinking()
-                piece = getattr(delta, "content", None) or ""
-                if piece:
-                    chunks.append(piece)
-                    if on_delta is not None:
-                        on_delta(piece)
+            with CancelWatcher(cancel_check, _abort):
+                stream = client.chat.completions.create(
+                    model=request.model or self.spec.default_model,
+                    messages=request.messages(self.default_prompt),
+                    stream=True,
+                    **kwargs,
+                )
+                for chunk in stream:
+                    if cancel_check and cancel_check():
+                        break
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    if delta is None:
+                        continue
+                    reasoning = getattr(delta, "reasoning_content", None) or ""
+                    if reasoning and not notified_thinking and on_thinking is not None:
+                        notified_thinking = True
+                        on_thinking()
+                    piece = getattr(delta, "content", None) or ""
+                    if piece:
+                        chunks.append(piece)
+                        if on_delta is not None:
+                            on_delta(piece)
+        except Exception:
+            if not (cancel_check and cancel_check()):
+                raise
         finally:
-            close_fn = getattr(stream, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:      # noqa: BLE001
-                    pass
+            _abort()
         result = "".join(chunks).strip()
         if not result and not (cancel_check and cancel_check()):
             raise ProviderError(f"{self.spec.label} 流式返回空结果")

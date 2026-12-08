@@ -206,10 +206,21 @@ class PipelineRunner:
             self._fire(after, ctx, plan)
         return ctx
 
-    def run_page(self, ctx: PageContext, plan: StagePlan) -> PageContext:
+    def run_page(self, ctx: PageContext, plan: StagePlan, *, cancel_check=None) -> PageContext:
+        if cancel_check is not None:
+            ctx.cache["cancel_check"] = cancel_check
+        else:
+            cancel_check = ctx.cache.get("cancel_check")
+
+        def _is_cancelled() -> bool:
+            return bool(cancel_check and cancel_check())
+
         idx = 0
         total = len(self.stages)
         while idx < total:
+            if _is_cancelled():
+                ctx.cache["cancelled"] = True
+                return ctx.fail("已取消")
             stage = self.stages[idx]
             name = getattr(stage, "name", stage.__class__.__name__)
             if not plan.enables(name):
@@ -233,6 +244,8 @@ class PipelineRunner:
                 trans_error = None
 
                 def _run_mask():
+                    if _is_cancelled():
+                        return
                     mask_stage.run(ctx, plan)
 
                 with ThreadPoolExecutor(max_workers=1) as pool:
@@ -246,6 +259,9 @@ class PipelineRunner:
                     except Exception as error:      # noqa: BLE001
                         mask_error = error
 
+                if _is_cancelled():
+                    ctx.cache["cancelled"] = True
+                    return ctx.fail("已取消")
                 if trans_error is not None:
                     logger.error("stage translate 失败: %s", trans_error, exc_info=True)
                     ctx.stats["translate_error"] = f"{type(trans_error).__name__}: {trans_error}"
@@ -265,6 +281,9 @@ class PipelineRunner:
                 continue
 
             ctx = self._run_one(stage, ctx, plan)
+            if _is_cancelled():
+                ctx.cache["cancelled"] = True
+                return ctx.fail("已取消")
             if not ctx.ok:
                 return ctx
             idx += 1
@@ -287,7 +306,10 @@ class PipelineRunner:
             ctx = PageContext(source_path=str(page), output_path=str(page))
             if load_page is not None:
                 ctx = load_page(ctx, plan) or ctx
-            ctx = self.run_page(ctx, plan)
+            ctx = self.run_page(ctx, plan, cancel_check=cancel)
+            if ctx.cache.get("cancelled"):
+                results.append({"page": page, "status": "cancelled"})
+                break
             if save_page is not None and ctx.ok:
                 save_page(ctx, plan)
             results.append({"page": page, "status": "ok" if ctx.ok else "failed",

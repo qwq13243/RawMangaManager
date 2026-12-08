@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -64,6 +65,14 @@ class _WebGlossaryLookupThread(QThread):
         self.store = store
         self.skip_updated = skip_updated
         self.subject_id = subject_id
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
 
     def run(self):
         try:
@@ -79,13 +88,17 @@ class _WebGlossaryLookupThread(QThread):
                 existing=self.store,
                 subject_id=self.subject_id,
                 skip_updated=self.skip_updated,
-                llm_call=run_glossary_llm_call,
+                llm_call=lambda sp, up: run_glossary_llm_call(
+                    sp, up, cancel_check=self._cancel_event.is_set
+                ),
                 dedicated_search_llm=is_dedicated_glossary_search_enabled(),
             )
-            self.done_signal.emit(result)
+            if not self._cancel_event.is_set():
+                self.done_signal.emit(result)
         except Exception as err:      # noqa: BLE001
-            logger.error("联网查询术语表失败: %s", err, exc_info=True)
-            self.error_signal.emit(str(err))
+            if not self._cancel_event.is_set():
+                logger.error("联网查询术语表失败: %s", err, exc_info=True)
+                self.error_signal.emit(str(err))
 
 
 class GlossaryDialog(QDialog):
@@ -279,7 +292,18 @@ class GlossaryDialog(QDialog):
             self.table.removeRow(row)
 
     def _set_busy(self, busy: bool, msg: str = ""):
-        self.btn_web_lookup.setEnabled(not busy)
+        if busy:
+            self.btn_web_lookup.setText("⏹ 停止查询")
+            self.btn_web_lookup.setStyleSheet(
+                "background: #FFEBEE; color: #C62828; font-weight: bold; padding: 5px 10px;"
+            )
+            self.btn_web_lookup.setEnabled(True)
+        else:
+            self.btn_web_lookup.setText("🌐 联网查译名 / 校准术语")
+            self.btn_web_lookup.setStyleSheet(
+                "background: #E8F5E9; color: #2E7D32; font-weight: bold; padding: 5px 10px;"
+            )
+            self.btn_web_lookup.setEnabled(True)
         self.btn_pick_subject.setEnabled(not busy)
         self.btn_save.setEnabled(not busy)
         if msg:
@@ -296,7 +320,14 @@ class GlossaryDialog(QDialog):
 
     def start_web_lookup(self, checked: bool = False, *, subject_id: Optional[int] = None):
         if self._lookup_thread is not None and self._lookup_thread.isRunning():
-            return
+            if not self._lookup_thread.is_cancelled:
+                self._lookup_thread.cancel()
+                self._set_busy(False, "已取消联网查询")
+                return
+            self._lookup_thread.wait(500)
+            if self._lookup_thread.isRunning():
+                self.lbl_status.setText("上一次查询正在收尾，请稍后再试…")
+                return
         self.store = self.collect_store_from_table()
         title_jp, title_zh, title_romaji = self._manga_titles()
         if not any((title_jp, title_zh, title_romaji)) and not subject_id:
@@ -409,5 +440,6 @@ class GlossaryDialog(QDialog):
 
     def closeEvent(self, event):
         if self._lookup_thread is not None and self._lookup_thread.isRunning():
+            self._lookup_thread.cancel()
             self._lookup_thread.wait(2000)
         super().closeEvent(event)

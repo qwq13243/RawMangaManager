@@ -254,6 +254,7 @@ class SaberDetector:
                 db_out, mask_out = self.model(batch)
             db_out = db_out.float().sigmoid().cpu().numpy()
             mask_out = mask_out.float().cpu().numpy()
+        del batch
             
         # 5. Postprocess
         mask_squeezed = mask_out[0, 0, :, :]

@@ -106,6 +106,10 @@ class OcrStage:
         self.ocr = ocr
 
     def run(self, ctx: PageContext, plan: StagePlan) -> PageContext:
+        cancel_check = ctx.cache.get("cancel_check")
+        if cancel_check and cancel_check():
+            ctx.cache["cancelled"] = True
+            return ctx
         valid_blocks = []
         crops = []
         im_w, im_h = ctx.image.size
@@ -166,6 +170,10 @@ class TranslateStage:
             return ctx
 
         translate_plan = plan.translate
+        cancel_check = ctx.cache.get("cancel_check")
+        if cancel_check and cancel_check():
+            ctx.cache["cancelled"] = True
+            return ctx
         logger.info("Batch translating %d bubbles (provider=%s)...",
                     len(texts_to_translate), translate_plan.provider)
         try:
@@ -180,7 +188,11 @@ class TranslateStage:
                 max_retries=translate_plan.max_retries,
                 glossary=translate_plan.glossary,
                 item_retries=translate_plan.item_retries,
+                cancel_check=cancel_check,
             )
+            if cancel_check and cancel_check():
+                ctx.cache["cancelled"] = True
+                return ctx
             failed_bubbles = 0
             for index, block in enumerate(blocks_to_translate):
                 trans_text = translated_results[index]
@@ -223,6 +235,10 @@ class MaskStage:
     hook_after = ""
 
     def run(self, ctx: PageContext, plan: StagePlan) -> PageContext:
+        cancel_check = ctx.cache.get("cancel_check")
+        if cancel_check and cancel_check():
+            ctx.cache["cancelled"] = True
+            return ctx
         logger.info("Inpainting...")
         bubble_coords = [block.xyxy for block in ctx.blocks]
         bubble_polygons = [block.polygon for block in ctx.blocks]
@@ -250,6 +266,10 @@ class RenderStage:
     hook_after = "after_render"
 
     def run(self, ctx: PageContext, plan: StagePlan) -> PageContext:
+        cancel_check = ctx.cache.get("cancel_check")
+        if cancel_check and cancel_check():
+            ctx.cache["cancelled"] = True
+            return ctx
         logger.info("Rendering...")
         apply_auto_font_sizes(ctx.blocks, plan.render.font_min, plan.render.font_max,
                               bool(plan.render.auto_font))

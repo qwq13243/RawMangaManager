@@ -2,6 +2,7 @@ import re
 import os
 import json
 import logging
+import threading
 from collections import OrderedDict
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene,
                                QGraphicsPixmapItem, QApplication, QComboBox, QHBoxLayout,
@@ -35,23 +36,40 @@ class _SinglePageRetranslateThread(QThread):
             self.targets = list(targets or [])
         self.glossary = glossary or ""
         self.lock_keys = list(lock_keys or [])
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self):
         last_dst = self.targets[-1][1] if self.targets else ""
         total_failed_bubbles = 0
         pages_ok = 0
         try:
-            from core.saber.pipeline import SaberPipeline
+            from core.saber.pipeline import get_shared_pipeline, release_gpu_memory
             import time as _time
 
-            pipeline = SaberPipeline()
+            pipeline = get_shared_pipeline()
             total = len(self.targets)
             for idx, (src_path, dst_path) in enumerate(self.targets, 1):
+                if self._cancel_event.is_set():
+                    break
                 self.progress_signal.emit(idx, total)
                 os.makedirs(os.path.dirname(dst_path), exist_ok=True)
                 stats = {}
-                ok = pipeline.process_image(src_path, dst_path,
-                                            glossary=self.glossary, stats=stats)
+                try:
+                    ok = pipeline.process_image(
+                        src_path, dst_path,
+                        glossary=self.glossary, stats=stats,
+                        cancel_check=self._cancel_event.is_set,
+                    )
+                except TypeError:
+                    ok = pipeline.process_image(
+                        src_path, dst_path,
+                        glossary=self.glossary, stats=stats,
+                    )
+                if self._cancel_event.is_set():
+                    break
                 failed_bubbles = int(stats.get("failed_bubbles") or 0)
                 total_failed_bubbles += failed_bubbles
                 state_path = os.path.join(os.path.dirname(dst_path), STATE_FILE_NAME)
@@ -67,17 +85,18 @@ class _SinglePageRetranslateThread(QThread):
                 if file_ok:
                     pages_ok += 1
                     last_dst = dst_path
-            self.done_signal.emit(pages_ok > 0, last_dst, total_failed_bubbles, pages_ok)
+            if not self._cancel_event.is_set():
+                self.done_signal.emit(pages_ok > 0, last_dst, total_failed_bubbles, pages_ok)
         except Exception as err:      # noqa: BLE001
-            logger.error("单页/双页重翻失败: %s", err, exc_info=True)
-            self.done_signal.emit(False, last_dst, -1, pages_ok)
+            if not self._cancel_event.is_set():
+                logger.error("单页/双页重翻失败: %s", err, exc_info=True)
+                self.done_signal.emit(False, last_dst, -1, pages_ok)
         finally:
             if self.lock_keys:
                 resource_locks.release(self.lock_keys, owner=_RETRANS_LOCK_OWNER)
             try:
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                from core.saber.pipeline import release_gpu_memory
+                release_gpu_memory()
             except Exception:      # noqa: BLE001
                 pass
 
@@ -815,6 +834,9 @@ class MangaReader(QWidget):
 
     def closeEvent(self, event):
         try:
+            if self._retrans_thread is not None and self._retrans_thread.isRunning():
+                self._retrans_thread.cancel()
+                self._retrans_thread.wait(3000)
             if not self._closed_by_navigation:
                 self._emit_page_progress()
             self._save_window_state()

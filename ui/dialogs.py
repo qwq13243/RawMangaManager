@@ -205,6 +205,7 @@ class DetailDialog(QDialog):
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setMaximumHeight(120)
+        self.log_output.document().setMaximumBlockCount(1000)
         self.log_output.setStyleSheet("background: #F5F5F5; font-family: Consolas; font-size: 11px;")
 
         layout.addWidget(top_frame)
@@ -1152,6 +1153,8 @@ class DetailDialog(QDialog):
             QTimer.singleShot(100, self.close)
             return
         self._waiting_to_close = False
+        self.trans_thread = None
+        self.workthread = None
         self._release_job_locks()
         self._release_core_task()
         super().closeEvent(event)
@@ -1215,11 +1218,12 @@ class DetailDialog(QDialog):
 
     def on_translation_done(self):
         self.btn_cancel_trans.setEnabled(False)
+        self.trans_thread = None
         self.log("所有翻译任务已结束。")
         self.load_chapters()
 
     def cancel_translation(self):
         if is_alive(getattr(self, 'trans_thread', None)):
             self.trans_thread.cancel()
-            self.log("正在停止翻译任务，将在当前这一页翻完后停止...")
+            self.log("正在立即停止翻译任务…")
         self.btn_cancel_trans.setEnabled(False)
