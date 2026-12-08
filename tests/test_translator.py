@@ -245,8 +245,8 @@ class _BatchAdapter:
 
     def translate_text(self, request, ctx):
         self.calls.append(request.text)
-        if "<|0|>" in request.text and "<|1|>" in request.text:
-            return "<|0|>甲\n<|1|>【翻译失败】"
+        if ("[[0]]" in request.text and "[[1]]" in request.text) or ("<|0|>" in request.text and "<|1|>" in request.text):
+            return "[[0]]甲\n[[1]]【翻译失败】"
         return "乙"
 
     def list_models(self, ctx):
@@ -421,21 +421,31 @@ def test_translate_batch_stream_emits_items_incrementally():
 def test_batch_parser_handles_swapped_and_fullwidth_tags():
     from core.saber.translator import _IncrementalBatchParser, _parse_batch_response
 
-    raw = "<|0>|嗯，因为从出生起就不在\n<｜1｜>母亲说想三个人一起生活\n<| 2 |>这样啊……"
-    parsed = _parse_batch_response(raw, 3)
-    assert parsed == ["嗯，因为从出生起就不在", "母亲说想三个人一起生活", "这样啊……"], \
-        f"变体编号标签应能正确解析并清除：{parsed!r}"
+    raw = (
+        "[[0]]之前那次…\n"
+        "<|1>|嗯，因为从出生起就不在\n"
+        "<｜2｜>母亲说想三个人一起生活\n"
+        "<|3>DL-Raw.Se\n"
+        "</4>我…\n"
+        "<5|>当然明白啦!!"
+    )
+    expected = [
+        "之前那次…",
+        "嗯，因为从出生起就不在",
+        "母亲说想三个人一起生活",
+        "DL-Raw.Se",
+        "我…",
+        "当然明白啦!!",
+    ]
+    parsed = _parse_batch_response(raw, 6)
+    assert parsed == expected, f"新旧/残缺编号标签应全部正确解析并清除：{parsed!r}"
 
     emitted = []
-    inc = _IncrementalBatchParser(3)
+    inc = _IncrementalBatchParser(6)
     for ch in raw:
         emitted.extend(inc.feed(ch))
     emitted.extend(inc.finish())
-    assert emitted == [
-        (0, "嗯，因为从出生起就不在"),
-        (1, "母亲说想三个人一起生活"),
-        (2, "这样啊……"),
-    ], f"流式解析器应兼容 <|n>| / 全角标签：{emitted!r}"
+    assert emitted == list(enumerate(expected)), f"流式解析器应兼容 [[n]] / <|n> / </n> / <|n>|：{emitted!r}"
 
 
 def test_clean_translated_item_strips_leaked_multi_bubble_dump():
@@ -443,6 +453,7 @@ def test_clean_translated_item_strips_leaked_multi_bubble_dump():
 
     leaked = "<|6>|那我就先告辞了\n<|7>|啊，好的，多谢\n<|8>|说起来"
     assert _clean_translated_item(leaked) == "那我就先告辞了"
+    assert _clean_translated_item("[[21]]对吧!!\n<|22>DL-Raw.Se\n<|23>我…") == "对吧!!"
     assert _clean_translated_item("<|12>|单独一条") == "单独一条"
 
 

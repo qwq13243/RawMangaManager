@@ -105,47 +105,69 @@ def _safely_extract_from_json(json_str, field_name):
 
 def _assemble_batch_prompt(text_list, prompt_template=None):
     """
-    将多个文本拼装成一个 Prompt，使用 <|n|> 标记。
+    将多个文本拼装成一个 Prompt，使用 [[n]] 标记（避免与 Qwen/DeepSeek 等模型的 <|...|> 特殊 token 冲突）。
     """
     prompt = "请将以下日文文本翻译成中文，保持原有语调和情感。\n"
-    prompt += "回复格式必须严格遵守：每行以 <|n|> 开头，后跟翻译结果，n代表文本编号。\n"
-    prompt += "例如：\n<|0|>你好\n<|1|>世界\n\n待翻译文本：\n"
+    prompt += "回复格式必须严格遵守：每行以 [[n]] 开头，后跟翻译结果，n代表文本编号，不要增删或合并编号。\n"
+    prompt += "例如：\n[[0]]你好\n[[1]]世界\n\n待翻译文本：\n"
     
     for i, text in enumerate(text_list):
-        prompt += f"<|{i}|>{text}\n"
+        prompt += f"[[{i}]]{text}\n"
         
     return prompt
 
-# 兼容常见大模型变体标记：<|1|>、<|1>|、<｜1｜>、<| 1 |> 等
-_BATCH_TAG_RE = re.compile(r"<[|｜]\s*(\d+)\s*(?:[|｜]>|>[|｜])")
+# 新标准标记 [[n]]（避免与 Qwen/DeepSeek 等模型内置 <|...|> 特殊 token 冲突），
+# 同时兼容所有历史格式与模型常见笔误变体：
+# [[12]] / 【【12】】 / <|12|> / <|12>| / <|12> / </12> / <12|> / <｜12｜> / <｜12>
+_BATCH_TAG_RE = re.compile(
+    r"(?:"
+    r"\[\[\s*(\d+)\s*\]\]"
+    r"|【【\s*(\d+)\s*】】"
+    r"|<\s*[|｜/]\s*(\d+)\s*(?:[|｜]\s*>|>\s*[|｜]|>)"
+    r"|<\s*(\d+)\s*[|｜]\s*>"
+    r")"
+)
+_LEADING_TAG_RE = re.compile(r"^(?:" + _BATCH_TAG_RE.pattern + r"\s*)+")
+# 防串行漏切兜底：正文中若出现新行且以可疑编号标记开头（即使缺了右括号），直接截断
+_LEAKED_LINE_TAG_RE = re.compile(r"\n\s*(?:\[\[\s*\d+|【【\s*\d+|<\s*[|｜/]?\s*\d+\s*[|｜>])")
+
+
+def _tag_index(match: re.Match) -> int:
+    for g in match.groups():
+        if g is not None:
+            return int(g)
+    raise ValueError("batch tag match missing index")
 
 
 def _clean_translated_item(text: str) -> str:
-    """清理单条译文中可能残留的 <|n|> / <|n>| 标记，并防止串行漏切导致整段多气泡灌入同一气泡。"""
+    """清理单条译文中可能残留的 [[n]] / <|n|> / <|n> 标记，并防止串行漏切导致多气泡灌入同一气泡。"""
     if not text:
         return ""
     cleaned = str(text).strip()
     # 若开头残留任何批次标记，直接剥离
-    cleaned = re.sub(r"^(?:<[|｜]\s*\d+\s*(?:[|｜]>|>[|｜])\s*)+", "", cleaned).strip()
+    cleaned = _LEADING_TAG_RE.sub("", cleaned).strip()
     # 若正文中意外出现后续标记（如整批未切开），截断到下一个标记前，绝不把别的气泡灌进当前气泡
     next_tag = _BATCH_TAG_RE.search(cleaned)
     if next_tag:
         cleaned = cleaned[:next_tag.start()].strip()
+    leaked_line = _LEAKED_LINE_TAG_RE.search(cleaned)
+    if leaked_line:
+        cleaned = cleaned[:leaked_line.start()].strip()
     return cleaned
 
 
 def _parse_batch_response(response_text, expected_count):
     """
-    解析 LLM 返回的 <|n|> 格式文本（兼容 <|n>| / <｜n｜> 等常见模型笔误变体）。
+    解析 LLM 返回的 [[n]] / <|n|> 格式文本（全面兼容 <|n>| / <|n> / </n> / <｜n｜> 等变体）。
     """
     results = {}
     text = str(response_text or "")
 
-    # 1. 按容错正则切分所有 <|n|> / <|n>| 标记
+    # 1. 按容错正则切分所有编号标记
     matches = list(_BATCH_TAG_RE.finditer(text))
     for i, match in enumerate(matches):
         try:
-            idx = int(match.group(1))
+            idx = _tag_index(match)
         except ValueError:
             continue
         start = match.end()
@@ -230,7 +252,7 @@ def translate_batch_text(text_list, target_language, model_provider,
         if glossary_block:
             base_system_prompt += f"\n\n{glossary_block}"
     
-    system_prompt = base_system_prompt + "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
+    system_prompt = base_system_prompt + "\n重要：请严格按照 [[n]] 格式直接输出译文，不要包含思考过程或其他解释性文字。"
     single_system_prompt = base_system_prompt + "\n重要：只输出最终中文译文，不要输出编号标记、思考过程或解释。"
 
     if os.environ.get("MANGA_PROMPT_DEBUG", "0") == "1":
@@ -359,7 +381,7 @@ class _IncrementalBatchParser:
             return []
         ready = []
         for i in range(len(matches) - 1):
-            idx = int(matches[i].group(1))
+            idx = _tag_index(matches[i])
             if idx in self.emitted or not (0 <= idx < self.expected_count):
                 continue
             text = _clean_translated_item(self.buffer[matches[i].end():matches[i + 1].start()])
@@ -375,7 +397,7 @@ class _IncrementalBatchParser:
         matches = list(self._TAG_RE.finditer(self.buffer))
         if matches:
             last = matches[-1]
-            idx = int(last.group(1))
+            idx = _tag_index(last)
             if idx not in self.emitted and 0 <= idx < self.expected_count:
                 text = _clean_translated_item(self.buffer[last.end():])
                 if text:
@@ -443,7 +465,7 @@ def translate_batch_stream(text_list, target_language, model_provider,
         glossary_block = format_glossary_for_prompt(glossary)
         if glossary_block:
             system_prompt += f"\n\n{glossary_block}"
-    system_prompt += "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
+    system_prompt += "\n重要：请严格按照 [[n]] 格式直接输出译文，不要包含思考过程或其他解释性文字。"
 
     if rpm_limit_translation and rpm_limit_translation > 0:
         with _limiter_lock:
