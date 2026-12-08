@@ -1,0 +1,201 @@
+"""统一 HTTP 传输层（全项目共用）：超时、重试、退避、TLS 策略、结构化错误。
+
+旧实现（fast_scrapers）：
+- 全部 `verify=False`，且没有任何 `HTTPAdapter`/`Retry`，网络抖动直接失败；
+- `stream=True` 却立刻 `response.content` 把大图整体读进内存；
+- 失败原因被 `except Exception: pass` 吞掉，只留一句"下载未成功"。
+
+这里提供一个集中入口，源站层只调用它。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import ssl
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Callable, Dict, Mapping, Optional, Tuple
+
+import requests
+import truststore
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+logger = logging.getLogger("manga.http")
+
+DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+@dataclass(frozen=True)
+class HttpPolicy:
+    timeout: Tuple[float, float] = (10.0, 25.0)     # (连接, 读取)
+    max_attempts: int = 3
+    backoff: float = 0.6
+    verify_tls: bool = True
+    retry_statuses: Tuple[int, ...] = (429, 500, 502, 503, 504)
+    max_bytes: int = 64 << 20                       # 单文件上限（防超大图把内存吃满）
+    range_chunk_size: int = 0
+
+    def as_requests_timeout(self) -> Tuple[float, float]:
+        return self.timeout
+
+
+class SystemTrustAdapter(HTTPAdapter):
+    """使用系统信任链，保留 Requests 对显式 CA 文件的支持。"""
+
+    def __init__(self, **kwargs):
+        self._ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        super().__init__(**kwargs)
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
+        if host_params["scheme"] == "https" and verify is True:
+            pool_kwargs["ssl_context"] = self._ssl_context
+        return host_params, pool_kwargs
+
+
+def build_session(headers: Optional[Mapping[str, str]] = None,
+                  policy: Optional[HttpPolicy] = None) -> requests.Session:
+    """构造带重试策略的 Session（CPU 无关，线程安全可用）。"""
+    policy = policy or HttpPolicy()
+    session = requests.Session()
+    session.headers.update({"User-Agent": DEFAULT_UA})
+    if headers:
+        session.headers.update(dict(headers))
+    retry = Retry(
+        total=policy.max_attempts,
+        connect=policy.max_attempts,
+        read=policy.max_attempts,
+        backoff_factor=policy.backoff,
+        status_forcelist=policy.retry_statuses,
+        allowed_methods=frozenset(["GET", "POST", "HEAD"]),
+        raise_on_status=False,
+    )
+    adapter = SystemTrustAdapter(max_retries=retry, pool_connections=10, pool_maxsize=20)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+def request(session: requests.Session, method: str, url: str, *,
+            policy: Optional[HttpPolicy] = None, **kwargs) -> requests.Response:
+    """发请求（自动超时 + 结构化错误信息）。"""
+    policy = policy or HttpPolicy()
+    kwargs.setdefault("timeout", policy.as_requests_timeout())
+    if not policy.verify_tls:
+        kwargs.setdefault("verify", False)
+    try:
+        return session.request(method, url, **kwargs)
+    except requests.RequestException as error:
+        logger.warning("HTTP %s %s 失败: %s", method, url[:120], error)
+        raise
+
+
+def fetch_bytes(session: requests.Session, url: str, *,
+                referer: Optional[str] = None, policy: Optional[HttpPolicy] = None,
+                origin: Optional[str] = None,
+                cancelled: Optional[Callable[[], bool]] = None) -> Tuple[Optional[bytes], str]:
+    """取二进制内容，返回 (bytes, error)；超过上限或失败时 bytes 为 None。"""
+    policy = policy or HttpPolicy()
+    headers: Dict[str, str] = {}
+    if referer:
+        headers["Referer"] = referer
+    if origin:
+        headers["Origin"] = origin
+    if cancelled and cancelled():
+        return None, "已取消"
+    if policy.range_chunk_size:
+        try:
+            content = _fetch_by_range(session, url, headers, policy, cancelled)
+            if content is not None:
+                return content, ""
+        except (requests.RequestException, ValueError) as error:
+            logger.debug("分段下载失败，改用整图请求: %s", error)
+    try:
+        if cancelled and cancelled():
+            return None, "已取消"
+        with request(session, "GET", url, policy=policy, headers=headers or None, stream=True) as response:
+            response.raise_for_status()
+            return _read_bytes(response, policy.max_bytes, cancelled), ""
+    except (requests.RequestException, ValueError) as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def _read_bytes(response: requests.Response, limit: int, cancelled=None) -> bytes:
+    content_length = int(response.headers.get("Content-Length") or 0)
+    if content_length > limit:
+        raise ValueError(f"文件过大（{content_length} 字节）")
+    result = bytearray()
+    for chunk in response.iter_content(64 * 1024):
+        if cancelled and cancelled():
+            raise requests.RequestException("已取消")
+        if len(result) + len(chunk) > limit:
+            raise ValueError(f"文件超过上限 {limit} 字节")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def _fetch_by_range(session, url, headers, policy, cancelled):
+    """对支持 Range 和强 ETag 的服务器并行读取同一个文件。"""
+    chunk_size = min(policy.range_chunk_size, policy.max_bytes)
+    base_headers = {**headers, "Accept-Encoding": "identity"}
+    first_headers = {**base_headers, "Range": f"bytes=0-{chunk_size - 1}"}
+    with request(session, "GET", url, policy=policy, headers=first_headers, stream=True) as response:
+        response.raise_for_status()
+        if response.status_code == 200:
+            return _read_bytes(response, policy.max_bytes, cancelled)
+        match = re.fullmatch(r"bytes 0-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+        if response.status_code != 206 or not match:
+            return None
+        end, total = map(int, match.groups())
+        if not 0 < total <= policy.max_bytes:
+            raise ValueError(f"文件超过上限 {policy.max_bytes} 字节")
+        if end != min(total, chunk_size) - 1:
+            return None
+        etag = response.headers.get("ETag", "")
+        if total > chunk_size and not etag.startswith('"'):
+            return None
+        first = _read_bytes(response, end + 1, cancelled)
+        if len(first) != end + 1:
+            return None
+    if len(first) == total:
+        return first
+
+    def read_range(start):
+        if cancelled and cancelled():
+            raise requests.RequestException("已取消")
+        stop = min(start + chunk_size, total) - 1
+        range_headers = {**base_headers, "Range": f"bytes={start}-{stop}", "If-Range": etag}
+        expected_range = f"bytes {start}-{stop}/{total}"
+        length = stop - start + 1
+        with request(session, "GET", url, policy=policy, headers=range_headers, stream=True) as part:
+            part.raise_for_status()
+            if (part.status_code != 206 or part.headers.get("ETag") != etag
+                    or part.headers.get("Content-Range") != expected_range):
+                raise ValueError("CDN 响应的文件版本或字节范围不一致")
+            content = _read_bytes(part, length, cancelled)
+            if len(content) != length:
+                raise ValueError("CDN 返回的分段长度不足")
+            return content
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return first + b"".join(pool.map(read_range, range(chunk_size, total, chunk_size)))
+
+
+def describe_error(error: BaseException) -> str:
+    """把底层异常转成能看懂的短语。"""
+    text = str(error)
+    if "NameResolutionError" in text or "getaddrinfo" in text:
+        return "DNS 解析失败（域名可能已失效）"
+    if "Timeout" in text or "timed out" in text:
+        return "连接超时"
+    if "Connection refused" in text:
+        return "连接被拒绝"
+    if "403" in text:
+        return "被拒绝访问（403）"
+    if "404" in text:
+        return "页面不存在（404）"
+    if "SSL" in text or "certificate" in text:
+        return "证书校验失败"
+    return text[:120] or type(error).__name__

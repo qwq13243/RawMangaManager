@@ -1,12 +1,21 @@
+# ============ 运行时（下载 / 界面 / 几何）============
 PySide6
-requests
+requests>=2.32.4
+truststore>=0.10
 urllib3
 beautifulsoup4
-gdown
+gdown>=6.0.0
 Pillow
 numpy
 opencv-python
+shapely          # core/saber/data_types.py：气泡多边形/最小包围矩形几何运算
+pyclipper        # core/saber/dbnet/postprocess.py：检测框 unclip
+freetype-py      # core/saber/renderer.py：竖排字形墨迹度量（缺失时自动降级）
+
+# ============ 机器翻译 / OCR（重依赖，约 2~3 GB）============
 torch
+torchvision      # core/saber/dbnet/model.py：检测模型 resnet34 主干
+transformers     # manga-ocr 依赖
 einops
 manga-ocr
 protobuf

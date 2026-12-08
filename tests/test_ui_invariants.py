@@ -1,0 +1,1192 @@
+"""界面层不变量测试：卡片身份配对、追更任务收集口径、翻译选中口径。
+
+用临时数据库 + 离屏 Qt，**不碰真实库、不发任何网络请求**（封面抓取被显式屏蔽）。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+# 测试里禁止任何模态弹窗（否则 offscreen 下会一直等用户点确定而挂住）
+QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.Ok)
+QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.Ok)
+QMessageBox.critical = staticmethod(lambda *a, **k: QMessageBox.Ok)
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+
+from core.database import DBHelper, get_db, set_db
+from core.db import ChapterRepo, MangaRepo, SettingsRepo
+from core.tasks import download_lock_keys, resource_locks, task_center, translate_lock_keys
+from app.services.tasks import ChapterTask
+
+_app = QApplication.instance() or QApplication(sys.argv)
+
+# 必须在 import ui.* 之前把单例指向临时库：ui 模块用的是
+# `from core.database import db`（只在 import 时绑定一次实例）
+_TMPDIR = tempfile.mkdtemp(prefix="rmm_ui_")
+_LIBRARY = os.path.join(_TMPDIR, "library")
+os.makedirs(_LIBRARY, exist_ok=True)
+_HELPER = DBHelper(os.path.join(_TMPDIR, "ui.db"))
+SettingsRepo(_HELPER._database).set("base_dir", _LIBRARY)
+set_db(_HELPER)
+
+
+class _Signal:
+    def connect(self, *args, **kwargs):
+        pass
+
+    def disconnect(self, *args, **kwargs):
+        pass
+
+    def emit(self, *args, **kwargs):
+        pass
+
+
+def _clear_data():
+    _HELPER._database.execute("DELETE FROM chapters")
+    _HELPER._database.execute("DELETE FROM manga")
+
+
+def _clear_library():
+    """清掉上个用例留下的漫画目录（否则残留图片会串到下一个用例）。"""
+    import shutil
+    for name in os.listdir(_LIBRARY):
+        path = os.path.join(_LIBRARY, name)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _prepare_db(manga_count: int = 4, chapters: int = 6):
+    _clear_data()
+    _clear_library()
+    manga = MangaRepo(_HELPER._database)
+    repo = ChapterRepo(_HELPER._database)
+    ids = []
+    for index in range(manga_count):
+        manga_id = manga.add(title_zh=f"漫画{index}", title_jp="", title_romaji=f"Manga {index}",
+                             cover_path="", folder_name=f"Manga {index}",
+                             source_url=f"https://klmanga.work/manga-{index}/")
+        repo.upsert_many(manga_id, [
+            {"title": f"Manga {index} 【第{i}話】", "url": f"https://example.com/{manga_id}/{i}/"}
+            for i in range(1, chapters + 1)
+        ], "klmanga")
+        ids.append(manga_id)
+    return ids, _LIBRARY
+
+
+def _isolate_window(window):
+    """屏蔽封面抓取队列（否则会真的去源站下封面，测试会挂在网络上）。"""
+    window._schedule_cover_fetch = lambda tasks=None: None
+    window._pending_cover_tasks = []
+    return window
+
+
+def _isolate_dialog(dialog):
+    dialog._cover_fetching = True          # 让 fetch_cover_from_source 直接返回
+    dialog.fetch_cover_from_source = lambda manual=False: None
+    return dialog
+
+
+def _cleanup():
+    task_center.cancel_all()
+    task_center.shutdown(500)
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()      # 用例之间不要残留核心任务令牌
+    resource_locks.clear()               # 也不要残留资源锁（否则下一个用例被"已有任务在执行"挡住）
+
+
+def _mismatches(window):
+    db = get_db()
+    count = 0
+    for card in window.current_cards:
+        detail = db.get_manga_detail(card.manga_id)
+        real = detail["title_zh"] or detail["title_jp"] or detail["title_romaji"] or ""
+        if (card._state.get("title") or "") != real:
+            count += 1
+    return count
+
+
+def test_card_pairs_by_id_after_aborted_drag():
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    ids, _ = _prepare_db()
+    try:
+        from ui.main_window import MainWindow
+        window = _isolate_window(MainWindow())
+        assert len(window.current_cards) == len(ids)
+        assert _mismatches(window) == 0
+
+        window.on_drag_move_preview(ids[0], QPoint(300, 60))
+        window.refresh_grid()
+        _app.processEvents()
+        assert _mismatches(window) == 0, "拖拽中断后卡片必须仍与自己的漫画配对"
+
+        window._refresh_card(ids[1])
+        assert _mismatches(window) == 0
+    finally:
+        _cleanup()
+
+
+def test_catchup_only_takes_chapters_newer_than_newest_downloaded():
+    """一键追更：从上往下遇到的最新一个已下载章节就是水位线，只下它之后的章节。
+
+    例：376/375/374/373/372(已下载) → 只下 373~376；372 及更早的一律不碰。
+    """
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    ids, library = _prepare_db(manga_count=1, chapters=5)
+    try:
+        db = get_db()
+        import ui.main_window as mw
+
+        chapters = db.get_chapters(ids[0])
+        # 注意：get_chapters 是 chapter_num 倒序，别用下标猜话数
+        target = next(c for c in chapters if c[1] == "Ch.3")
+        chapter_dir = os.path.join(library, "Manga 0", target[2], target[2])
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+        db.mark_chapter_downloaded(target[0], chapter_dir)
+
+        captured = {}
+
+        class _StubWorker:
+            def __init__(self, task_type, kwargs, **extra):
+                captured.setdefault(task_type, []).extend(kwargs.get("chapters") or [])
+                self.progress_signal = _Signal()
+                self.finished_signal = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        mw.WorkerThread = _StubWorker
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        mw.core_task_guard.force_release()
+        window = _isolate_window(mw.MainWindow())
+        window.start_next_trans_batch = lambda: None    # 不触发翻译链路
+        window.run_catch_up()
+
+        titles = [task.chapter_str for task in captured.get("download", [])]
+        assert titles == ["Ch.4", "Ch.5"], \
+            f"只应下载最新已下载章节（Ch.3）之后的，且旧章节优先，实际 {titles}"
+        assert all(getattr(task, "base_dir", "") for task in captured["download"]), \
+            "任务里必须带保存目录（ChapterTask 自带上下文）"
+    finally:
+        _cleanup()
+
+
+def test_catchup_downloads_everything_when_nothing_downloaded_yet():
+    """一章都没下载过（新加的漫画）：没有水位线，全部都要下。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    _prepare_db(manga_count=1, chapters=4)
+    try:
+        import ui.main_window as mw
+        captured = {}
+
+        class _StubWorker:
+            def __init__(self, task_type, kwargs, **extra):
+                captured.setdefault(task_type, []).extend(kwargs.get("chapters") or [])
+                self.progress_signal = _Signal()
+                self.finished_signal = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        mw.WorkerThread = _StubWorker
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        mw.core_task_guard.force_release()
+        window = _isolate_window(mw.MainWindow())
+        window.start_next_trans_batch = lambda: None
+        window.run_catch_up()
+
+        titles = [task.chapter_str for task in captured.get("download", [])]
+        assert titles == ["Ch.1", "Ch.2", "Ch.3", "Ch.4"], f"没下过就全下，实际 {titles}"
+    finally:
+        _cleanup()
+
+
+def test_catchup_is_noop_when_newest_chapter_already_downloaded():
+    """最新一章已下载 → 已经追到最新，一键追更不产生任何下载任务。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    ids, library = _prepare_db(manga_count=1, chapters=4)
+    try:
+        db = get_db()
+        import ui.main_window as mw
+
+        chapters = db.get_chapters(ids[0])
+        newest = chapters[0]                     # 倒序：第一个就是最新章
+        chapter_dir = os.path.join(library, "Manga 0", newest[2], newest[2])
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+        db.mark_chapter_downloaded(newest[0], chapter_dir)
+
+        captured = {}
+
+        class _StubWorker:
+            def __init__(self, task_type, kwargs, **extra):
+                captured.setdefault(task_type, []).extend(kwargs.get("chapters") or [])
+                self.progress_signal = _Signal()
+                self.finished_signal = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        mw.WorkerThread = _StubWorker
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        mw.core_task_guard.force_release()
+        window = _isolate_window(mw.MainWindow())
+        window.start_next_trans_batch = lambda: None
+        window.run_catch_up()
+
+        assert not captured.get("download"), \
+            f"已经追到最新时不该有下载任务，实际 {[t.chapter_str for t in captured.get('download', [])]}"
+    finally:
+        _cleanup()
+
+
+def test_download_selected_ignores_watermark():
+    """「下载选中」不做水位线过滤：勾了旧章节 / 已下载章节，照样进队列（补全缺图用）。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, library = _prepare_db(manga_count=1, chapters=4)
+    try:
+        db = get_db()
+        from ui.dialogs import DetailDialog
+        import ui.dialogs as dialogs_mod
+
+        chapters = db.get_chapters(ids[0])
+        # 全部标记为已下载（水位线 = 最新章），这样"下载选中"若走水位线就会一章都不下
+        for cap in chapters:
+            chapter_dir = os.path.join(library, "Manga 0", cap[2], cap[2])
+            os.makedirs(chapter_dir, exist_ok=True)
+            open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+            db.mark_chapter_downloaded(cap[0], chapter_dir)
+
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+
+        # 只勾最旧的那一章
+        target = next(c for c in chapters if c[1] == "Ch.1")
+        for index in range(dialog.list_widget.count()):
+            item = dialog.list_widget.item(index)
+            cap = item.data(Qt.UserRole)
+            item.setCheckState(Qt.Checked if cap and cap[0] == target[0] else Qt.Unchecked)
+
+        captured = {}
+
+        class _StubDownload:
+            def __init__(self, task_type, kwargs, **extra):
+                captured["chapters"] = kwargs.get("chapters") or []
+                self.progress_signal = _Signal()
+                self.error_signal = _Signal()
+                self.finished_signal = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        original = dialogs_mod.WorkerThread
+        dialogs_mod.WorkerThread = _StubDownload
+        try:
+            dialog.download_selected()
+        finally:
+            dialogs_mod.WorkerThread = original
+
+        titles = [task.chapter_str for task in captured.get("chapters", [])]
+        assert titles == ["Ch.1"], f"下载选中要原样执行选中项（水位线之前的也要下），实际 {titles}"
+    finally:
+        _cleanup()
+
+
+def test_download_pending_still_respects_watermark():
+    """「一键下载未下载」保持水位线口径：只下追到哪儿之后的。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, library = _prepare_db(manga_count=1, chapters=5)
+    try:
+        db = get_db()
+        from ui.dialogs import DetailDialog
+        import ui.dialogs as dialogs_mod
+
+        chapters = db.get_chapters(ids[0])
+        target = next(c for c in chapters if c[1] == "Ch.3")
+        chapter_dir = os.path.join(library, "Manga 0", target[2], target[2])
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+        db.mark_chapter_downloaded(target[0], chapter_dir)
+
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+
+        captured = {}
+
+        class _StubDownload:
+            def __init__(self, task_type, kwargs, **extra):
+                captured["chapters"] = kwargs.get("chapters") or []
+                self.progress_signal = _Signal()
+                self.error_signal = _Signal()
+                self.finished_signal = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        original = dialogs_mod.WorkerThread
+        dialogs_mod.WorkerThread = _StubDownload
+        try:
+            dialog.download_pending()
+        finally:
+            dialogs_mod.WorkerThread = original
+
+        titles = [task.chapter_str for task in captured.get("chapters", [])]
+        assert titles == ["Ch.4", "Ch.5"], f"一键下载未下载只下水位线之后的，实际 {titles}"
+    finally:
+        _cleanup()
+
+
+class _DanglingWorker:
+    """模拟"底层 C++ 对象已被回收"的线程（isRunning() 会抛 RuntimeError）。"""
+
+    def isRunning(self):      # noqa: N802
+        raise RuntimeError("Internal C++ object (TranslationWorker) already deleted.")
+
+
+def test_catchup_translate_queue_holds_worker_payloads():
+    """一键追更填进翻译队列的必须是 TranslationWorker 认识的 dict。
+
+    回归：曾经塞的是 ChapterTask 对象，worker 里 `task['cap_id']` 直接
+    TypeError: 'ChapterTask' object is not subscriptable，翻译永远起不来。
+    """
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, library = _prepare_db(manga_count=1, chapters=3)
+    try:
+        db = get_db()
+        import ui.main_window as mw
+
+        chapters = db.get_chapters(ids[0])
+        target = chapters[0]
+        chapter_dir = os.path.join(library, "Manga 0", target[2], target[2])
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+        db.mark_chapter_downloaded(target[0], chapter_dir)
+
+        mw.WorkerThread = lambda task_type, kwargs, **extra: _StubWorker(task_type, kwargs, **extra)
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+
+        # 必须先把真的 TranslationWorker 换掉：真家伙会去加载 torch，而且会把队列取走
+        import saber_api_client
+        captured = {}
+
+        class _StubTranslation:
+            def __init__(self, tasks, **kwargs):
+                captured["tasks"] = list(tasks or [])
+                self.log_signal = _Signal()
+                self.chapter_finished = _Signal()
+                self.finished_all = _Signal()
+                self.finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        original = saber_api_client.TranslationWorker
+        saber_api_client.TranslationWorker = _StubTranslation
+        try:
+            mw.core_task_guard.force_release()
+            window = _isolate_window(mw.MainWindow())
+            window.run_catch_up()
+        finally:
+            saber_api_client.TranslationWorker = original
+
+        tasks = captured.get("tasks")
+        assert tasks, "已下载未翻译的章节应该进翻译队列并启动一批"
+        for item in tasks:
+            assert isinstance(item, dict), \
+                f"TranslationWorker 收到的必须是 dict，实际 {type(item).__name__}"
+            assert item.get("cap_id") and item.get("base_dir") and item.get("ch_title")
+        for item in window.pending_trans_tasks:
+            assert isinstance(item, dict), "队列里残留的也必须是 dict"
+    finally:
+        _cleanup()
+
+
+def test_catchup_and_detail_translate_only_after_latest_translated():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from app.services.translation_state import STATE_FILE_NAME, save_page_states
+    from ui import main_window as mw
+    from ui.dialogs import DetailDialog
+    import saber_api_client
+
+    ids, library = _prepare_db(manga_count=1, chapters=10)
+    db = get_db()
+    manga_id = ids[0]
+    chapters = {int(cap[9]): cap for cap in db.get_chapters(manga_id)}
+
+    def save_chapter(number, translation_status=None):
+        cap = chapters[number]
+        title = cap[2]
+        raw = Path(library) / "Manga 0" / title / title
+        raw.mkdir(parents=True, exist_ok=True)
+        (raw / "001.jpg").write_bytes(b"raw")
+        db.mark_chapter_downloaded(cap[0], str(raw))
+        if translation_status:
+            translated = raw.parent / f"Trans_{title}"
+            translated.mkdir()
+            (translated / "001.jpg").write_bytes(b"rendered")
+            save_page_states(translated / STATE_FILE_NAME, {"001.jpg": {"status": translation_status}})
+
+    class DownloadFinished(_Signal):
+        def connect(self, callback):
+            self.callback = callback
+
+        def emit(self):
+            self.callback()
+
+    class DownloadWorker(_StubWorker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.finished = DownloadFinished()
+
+    captured = []
+
+    class SimpleTranslationWorker:
+        def __init__(self):
+            self.log_signal = _Signal()
+            self.chapter_finished = _Signal()
+            self.finished = DownloadFinished()
+            self._running = True
+
+        def isRunning(self):      # noqa: N802
+            return self._running
+
+        def start(self):
+            pass
+
+        def finish(self):
+            self._running = False
+            self.finished.emit()
+
+    workers = []
+
+    def translation_worker(tasks, **kwargs):
+        captured.append([task["cap_id"] for task in tasks])
+        w = SimpleTranslationWorker()
+        workers.append(w)
+        return w
+
+    try:
+        for number in (2, 3, 5, 7):
+            save_chapter(number, "ok")
+        save_chapter(4, "partial")
+        for number in (6, 8, 10):
+            save_chapter(number)
+
+        # 两个缺页的章节都会补下载，旧的第 1 话应继续留在自动翻译队列外。
+        for number in (1, 9):
+            db.repos.chapters.set_media_state(chapters[number][0], total=1, downloaded_pages=0)
+
+        window = _isolate_window(mw.MainWindow())
+        with patch.object(mw, "WorkerThread", DownloadWorker), \
+                patch.object(saber_api_client, "TranslationWorker", translation_worker):
+            window.run_catch_up()
+            download = window.catchup_dl_worker
+            assert [task.chapter_num for task in download.kwargs["chapters"]] == [1, 9]
+            # 边下边翻流水线：已在磁盘上且在水位线之后（8、10）的章节立刻开翻
+            assert captured == [[chapters[8][0], chapters[10][0]]]
+            # 第 1 话在翻译水位线（第 7 话）之前，下完不应进入翻译队列
+            save_chapter(1)
+            window.on_catchup_dl_event({"type": "progress", "id": chapters[1][0],
+                                        "manga_id": manga_id})
+            assert not window.pending_trans_tasks, "水位线之前的旧章节不应入队"
+            # 第 9 话下完后立即进入待翻译队列；上一批翻完自动续跑第 9 话
+            save_chapter(9)
+            window.on_catchup_dl_event({"type": "progress", "id": chapters[9][0],
+                                        "manga_id": manga_id})
+            assert [t["cap_id"] for t in window.pending_trans_tasks] == [chapters[9][0]]
+            workers[0].finish()
+            assert captured == [[chapters[8][0], chapters[10][0]], [chapters[9][0]]]
+            download.finished.emit()
+            workers[1].finish()
+
+        expected = [chapters[number][0] for number in (8, 9, 10)]
+        assert sorted(cid for batch in captured for cid in batch) == sorted(expected)
+        dialog = _isolate_dialog(DetailDialog(manga_id))
+        detail_tasks = []
+        dialog.execute_translation = detail_tasks.extend
+        dialog.run_translator()
+        assert [task.chapter_id for task in detail_tasks] == expected
+    finally:
+        _cleanup()
+
+
+def test_catchup_pipeline_starts_translating_on_first_downloaded_chapter():
+    """边下边翻流水线：新书第 1 话下载完立刻启动翻译，无需等全部下完，且双边结束后才释放锁。"""
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from core.task_guard import core_task_guard
+    from ui import main_window as mw
+    import saber_api_client
+
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, library = _prepare_db(manga_count=1, chapters=3)
+    db = get_db()
+    manga_id = ids[0]
+    chapters = {int(cap[9]): cap for cap in db.get_chapters(manga_id)}
+
+    def save_chapter(number):
+        cap = chapters[number]
+        title = cap[2]
+        raw = Path(library) / "Manga 0" / title / title
+        raw.mkdir(parents=True, exist_ok=True)
+        (raw / "001.jpg").write_bytes(b"raw")
+        db.mark_chapter_downloaded(cap[0], str(raw))
+
+    class ManualSignal(_Signal):
+        def connect(self, callback):
+            self.callback = callback
+
+        def emit(self):
+            self.callback()
+
+    class PipelineDownloadWorker(_StubWorker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.finished = ManualSignal()
+            self._running = True
+
+        def isRunning(self):      # noqa: N802
+            return self._running
+
+        def finish(self):
+            self._running = False
+            self.finished.emit()
+
+    class PipelineTransWorker:
+        def __init__(self):
+            self.log_signal = _Signal()
+            self.chapter_finished = _Signal()
+            self.finished = ManualSignal()
+            self._running = True
+
+        def isRunning(self):      # noqa: N802
+            return self._running
+
+        def start(self):
+            pass
+
+        def finish(self):
+            self._running = False
+            self.finished.emit()
+
+    captured = []
+    trans_workers = []
+
+    def make_trans(tasks, **kwargs):
+        captured.append([t["cap_id"] for t in tasks])
+        w = PipelineTransWorker()
+        trans_workers.append(w)
+        return w
+
+    try:
+        window = _isolate_window(mw.MainWindow())
+        with patch.object(mw, "WorkerThread", PipelineDownloadWorker), \
+                patch.object(saber_api_client, "TranslationWorker", make_trans):
+            window.run_catch_up()
+            dl = window.catchup_dl_worker
+            assert not captured, "一话都还没下完时不应启动翻译"
+
+            # 第 1 话下载完 → 立刻启动翻译，此时下载线程仍在运行
+            save_chapter(1)
+            window.on_catchup_dl_event({"type": "progress", "id": chapters[1][0], "manga_id": manga_id})
+            assert captured == [[chapters[1][0]]], "第 1 话下完应立即开翻"
+            assert "trans" in window._core_task_parts
+
+            # 第 2 话下载完 → 排入待翻译队列（第 1 话还在翻）
+            save_chapter(2)
+            window.on_catchup_dl_event({"type": "progress", "id": chapters[2][0], "manga_id": manga_id})
+            assert [t["cap_id"] for t in window.pending_trans_tasks] == [chapters[2][0]]
+
+            # 下载全部结束时翻译还在跑，锁不能提前释放
+            dl.finish()
+            assert core_task_guard.current_task_name() == "一键追更"
+
+            # 第 1 话翻完 → 自动续跑第 2 话
+            trans_workers[0].finish()
+            assert captured == [[chapters[1][0]], [chapters[2][0]]]
+            assert core_task_guard.current_task_name() == "一键追更"
+
+            # 第 2 话翻完 → 全部结束，释放核心令牌和资源锁
+            trans_workers[1].finish()
+            assert core_task_guard.current_task_name() is None
+            assert not resource_locks.conflict_for(download_lock_keys())
+            assert not resource_locks.conflict_for(translate_lock_keys())
+    finally:
+        _cleanup()
+
+
+def test_settings_dialog_persists_download_concurrency():
+    """设置页提供图片下载并发数（默认 5），保存后下载策略立即读到新值。"""
+    from core.sources.download import DownloadPolicy
+    from ui.settings_dialog import SettingsDialog
+
+    _prepare_db(manga_count=1, chapters=1)
+    try:
+        db = get_db()
+        dlg = SettingsDialog()
+        assert dlg.spin_download_concurrency.value() == 5
+        dlg.spin_download_concurrency.setValue(8)
+        dlg.save_settings()
+        assert db.get_setting("download_concurrency") == "8"
+        assert DownloadPolicy.from_settings().concurrency == 8
+    finally:
+        _cleanup()
+
+
+def test_start_trans_batch_survives_deleted_worker_object():
+    """线程对象被回收后，start_next_trans_batch 不能抛 RuntimeError。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    _prepare_db(manga_count=1, chapters=2)
+    try:
+        import ui.main_window as mw
+        mw.WorkerThread = lambda task_type, kwargs, **extra: _StubWorker(task_type, kwargs, **extra)
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        window = _isolate_window(mw.MainWindow())
+        window.catchup_trans_worker = _DanglingWorker()
+        window.catchup_dl_worker = _DanglingWorker()
+        window.pending_trans_tasks = []
+        window.start_next_trans_batch()          # 不该抛异常
+        assert window.catchup_trans_worker is None, "失效引用要被清掉"
+    finally:
+        _cleanup()
+
+
+def test_stop_all_tasks_is_fast_and_does_not_break_next_task():
+    """停止按钮立即返回，持有资源直到工作线程退出。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    _prepare_db(manga_count=1, chapters=2)
+    try:
+        import time as _time
+        import ui.main_window as mw
+        mw.WorkerThread = lambda task_type, kwargs, **extra: _StubWorker(task_type, kwargs, **extra)
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        window = _isolate_window(mw.MainWindow())
+
+        cancelled = []
+
+        class _SlowWorker(_StubWorker):
+            def isRunning(self):      # noqa: N802
+                return True           # 假装还在跑
+
+            def cancel(self):
+                cancelled.append(True)
+
+        window.catchup_dl_worker = _SlowWorker("download", {})
+        window.pending_trans_tasks = [{"cap_id": 1}]
+        window._core_task_name = "一键追更"
+        token = window._acquire_core_task("一键追更")
+        assert token is not None
+        window._core_task_parts = {"dl"}
+        old_seq = window._new_catchup_generation()
+        collected = []
+        window._collect_catchup_translations = collected.append
+        resource_locks.acquire(download_lock_keys(), owner="主界面一键追更")
+        window._catchup_lock_keys = [download_lock_keys()]
+
+        started = _time.time()
+        window.stop_all_tasks()
+        elapsed = _time.time() - started
+        assert elapsed < 0.5, f"停止不能阻塞界面，实际用了 {elapsed:.2f}s"
+        assert cancelled, "要真的给线程发取消信号"
+        assert not window.pending_trans_tasks, "翻译队列要清空"
+        assert resource_locks.conflict_for(download_lock_keys()), "线程尚未退出时仍须持锁"
+        assert core_task_guard.try_acquire("探针")[0] is None
+        window._on_catchup_download_finished(old_seq, ())
+        assert not collected, "停止后收到下载完成事件也不能重建翻译队列"
+        assert not resource_locks.conflict_for(download_lock_keys())
+        assert core_task_guard.current_task_name() is None
+
+        # 迟到的旧回调无法释放新任务的令牌。
+        window._core_task_name = "一键追更"
+        new_token = window._acquire_core_task("一键追更")
+        assert new_token is not None
+        window._new_catchup_generation()
+        window._mark_core_task_part_done("dl", old_seq)
+        assert core_task_guard.current_task_name() == "一键追更", \
+            "旧一代线程的收尾不该释放新任务的令牌"
+        core_task_guard.force_release()
+    finally:
+        _cleanup()
+
+
+def test_translate_selected_skips_translated():
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    ids, library = _prepare_db(manga_count=1, chapters=3)
+    try:
+        db = get_db()
+        from ui.dialogs import DetailDialog
+
+        chapters = db.get_chapters(ids[0])
+        for cap in chapters:
+            chapter_dir = os.path.join(library, "Manga 0", cap[2], cap[2])
+            os.makedirs(chapter_dir, exist_ok=True)
+            open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
+            db.mark_chapter_downloaded(cap[0], chapter_dir)
+
+        # 同样注意倒序：明确取第 1 话
+        translated = next(c for c in chapters if c[1] == "Ch.1")
+        trans_dir = os.path.join(library, "Manga 0", translated[2], f"Trans_{translated[2]}")
+        os.makedirs(trans_dir, exist_ok=True)
+        open(os.path.join(trans_dir, "001.jpg"), "wb").write(b"x")
+        db.mark_chapter_translated(translated[0])
+
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+        for index in range(dialog.list_widget.count()):
+            item = dialog.list_widget.item(index)
+            if item.data(Qt.UserRole):
+                item.setCheckState(Qt.Checked)
+
+        captured = {}
+        import saber_api_client          # execute_translation 内部是局部 import，要改这个模块的属性
+        _real_translation_worker = saber_api_client.TranslationWorker
+
+        class _StubTranslation:
+            def __init__(self, tasks, **kwargs):
+                captured["tasks"] = tasks
+                self.log_signal = _Signal()
+                self.chapter_finished = _Signal()
+                self.finished_all = _Signal()
+                self.finished = _Signal()
+                self.job_progress = _Signal()
+                self.job_finished = _Signal()
+
+            def start(self):
+                pass
+
+            def isRunning(self):      # noqa: N802
+                return False
+
+            def cancel(self):
+                pass
+
+        saber_api_client.TranslationWorker = _StubTranslation
+        try:
+            dialog.translate_selected()
+        finally:
+            saber_api_client.TranslationWorker = _real_translation_worker
+        titles = [task["ch_title"] for task in captured.get("tasks", [])]
+        assert captured, "translate_selected 应该收集到任务"
+        assert "第1話" not in titles, "已翻译的章节不该重新翻译"
+        assert len(titles) == 2, f"应翻译剩下 2 章，实际 {titles}"
+    finally:
+        _cleanup()
+
+
+def _ask_recorder(answer):
+    """把 QMessageBox.question 换成一个只记录调用、不做模态等待的假实现。"""
+    asked = []
+    original = QMessageBox.question
+
+    def fake(parent, title, text, *args, **kwargs):
+        asked.append(text)
+        return answer
+
+    QMessageBox.question = staticmethod(fake)
+    return asked, original
+
+
+class _FakeJob:
+    """只用来让 task_center.running_keys() 认为"有个任务在跑"。"""
+
+    def __init__(self, key):
+        self.key = key
+        self.cancelled = False
+
+    def isRunning(self):      # noqa: N802
+        return not self.cancelled
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class _StubWorker:
+    """记录构造参数的假 worker（不会真的开线程/联网）。"""
+
+    def __init__(self, task_type, kwargs, **extra):
+        self.task_type = task_type
+        self.kwargs = kwargs
+        self.key = extra.get("key")
+        self.progress_signal = _Signal()
+        self.finished_signal = _Signal()
+        self.finished = _Signal()
+
+    def start(self):
+        pass
+
+    def isRunning(self):      # noqa: N802
+        return False
+
+    def cancel(self):
+        pass
+
+
+def test_conflict_prompt_when_download_lock_held():
+    """卡片页在下载时，主界面一键追更必须被挡住并说明原因，不能静默并行。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    _prepare_db(manga_count=1, chapters=3)
+    try:
+        import ui.main_window as mw
+        started = []
+        mw.WorkerThread = lambda task_type, kwargs, **extra: (
+            started.append(task_type) or _StubWorker(task_type, kwargs, **extra))
+        mw.BatchUpdateWorker = lambda *a, **k: _StubWorker("batch", {})
+        window = _isolate_window(mw.MainWindow())
+        window.start_next_trans_batch = lambda: None
+
+        resource_locks.acquire(download_lock_keys(), owner="漫画0 卡片页下载")
+        info = []
+        original_info = QMessageBox.information
+        QMessageBox.information = staticmethod(lambda *a, **k: info.append(a[2] if len(a) > 2 else ""))
+
+        try:
+            window.run_catch_up()
+        finally:
+            QMessageBox.information = original_info
+
+        assert info, "已占用下载资源时必须弹出冲突提示"
+        assert "下载" in info[0], f"提示要说明冲突原因，实际: {info[0]}"
+        assert not started, "冲突时不该真的启动下载线程"
+        assert core_task_guard.try_acquire("探针")[0], "被拦下后必须把核心任务令牌放掉，否则后续全被挡住"
+        core_task_guard.force_release()
+        assert getattr(window, "_catchup_lock_keys", []) == [], "没有启动任务就不该持有资源锁"
+    finally:
+        _cleanup()
+
+
+def test_dialog_translate_blocked_by_existing_lock_and_token_rolled_back():
+    """卡片页翻译提交时遇到冲突：要提示 + 回滚核心令牌 + 不启动线程。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, _library = _prepare_db(manga_count=1, chapters=3)
+    try:
+        db = get_db()
+        from ui.dialogs import DetailDialog
+        import ui.dialogs as dialogs_mod
+
+        chapters = db.get_chapters(ids[0])
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+
+        resource_locks.acquire(translate_lock_keys(), owner="主界面一键追更")
+
+        info = []
+        original_info = QMessageBox.information
+        QMessageBox.information = staticmethod(lambda *a, **k: info.append(a[2] if len(a) > 2 else ""))
+        started = []
+        original_worker = dialogs_mod.WorkerThread
+        dialogs_mod.WorkerThread = lambda *a, **k: started.append(a)
+        try:
+            dialog.execute_translation(chapters)
+        finally:
+            QMessageBox.information = original_info
+            dialogs_mod.WorkerThread = original_worker
+
+        assert info, "资源被占用时必须提示"
+        assert "翻译" in info[0], f"提示要说明冲突原因，实际: {info[0]}"
+        assert not started, "冲突时不该启动翻译线程"
+        assert not getattr(dialog, "_core_task_token", None), "冲突后核心令牌要回滚"
+        token, _busy = core_task_guard.try_acquire("探针")
+        assert token, "冲突后核心令牌必须已释放"
+        core_task_guard.force_release()
+    finally:
+        _cleanup()
+
+
+def test_close_dialog_asks_before_cancelling_running_job():
+    """关卡片页时：先问再取消；选「否」任务继续跑，选「是」才真取消。"""
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, _library = _prepare_db(manga_count=1, chapters=2)
+    try:
+        from ui.dialogs import DetailDialog
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+
+        job = _FakeJob(f"dialog:{ids[0]}:translate")
+        task_center._jobs[job.key] = job          # 登记成"正在翻译"
+        try:
+            asked, original_question = _ask_recorder(QMessageBox.No)
+            try:
+                closed = dialog.close()
+            finally:
+                QMessageBox.question = original_question
+            assert asked, "有关任务在跑时关窗必须先询问"
+            assert "翻译" in asked[0], f"提示要写清在翻译中，实际: {asked[0]}"
+            assert closed is False, "选「否」时窗口不该关闭"
+            assert not job.cancelled, "选「否」时任务必须继续跑"
+
+            asked, original_question = _ask_recorder(QMessageBox.Yes)
+            try:
+                dialog.close()
+            finally:
+                QMessageBox.question = original_question
+            assert asked, "第二次关窗仍要询问"
+            assert job.cancelled, "选「是」后任务必须被取消"
+        finally:
+            task_center._jobs.pop(job.key, None)
+    finally:
+        _cleanup()
+
+
+class _StubPipeline:
+    """可控的假翻译管线：按计划返回成功/失败，并记录每页被处理了几次。"""
+
+    def __init__(self, outcomes):
+        self.outcomes = dict(outcomes)      # name -> [True/False, ...]（按调用次序弹出）
+        self.calls = []
+
+    def process_image(self, src_path, dst_path, glossary="", stats=None):
+        name = os.path.basename(src_path)
+        self.calls.append(name)
+        plan = self.outcomes.get(name) or [True]
+        ok = plan.pop(0) if len(plan) > 1 else plan[0]
+        if stats is not None:
+            stats["bubbles"] = 1
+            stats["failed_bubbles"] = 0 if ok else 1
+        if ok:
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            open(dst_path, "wb").write(b"translated")
+        return ok
+
+
+def _translation_worker_for(chapter_dir, ch_title, base_dir):
+    from saber_api_client import TranslationWorker
+    return TranslationWorker([{"cap_id": 1, "base_dir": base_dir, "ch_title": ch_title,
+                               "manga_title": "Manga 0", "glossary": ""}])
+
+
+def test_translation_page_is_retried_then_accepted():
+    """整页第一次失败、第二次成功：要自动重试，并且不保留失败状态。"""
+    _ids, library = _prepare_db(manga_count=1, chapters=2)
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    try:
+        db = get_db()
+        db.set_setting("saber_translate_page_retries", "1")      # 共 2 次尝试
+        ch_title = "Manga 0 【第2話】"
+        base = os.path.join(library, "Manga 0")
+        chapter_dir = os.path.join(base, ch_title, ch_title)
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"raw")
+
+        worker = _translation_worker_for(chapter_dir, ch_title, base)
+        worker.pipeline = _StubPipeline({"001.jpg": [False, True]})
+
+        finished = []
+        worker.chapter_finished.connect(lambda cid: finished.append(cid))
+        worker._run_tasks(_job_context())
+
+        assert worker.pipeline.calls.count("001.jpg") == 2, \
+            f"第一页应该被试两次，实际 {worker.pipeline.calls}"
+        assert finished, "重试成功后这一章要标记完成"
+        state = _read_state(os.path.join(base, ch_title, "Trans_" + ch_title,
+                                         ".translate_state.json"))
+        assert state["001.jpg"]["status"] == "ok"
+
+        # 再跑一遍：已经 ok 的页不该再翻译
+        again = _translation_worker_for(chapter_dir, ch_title, base)
+        again.pipeline = _StubPipeline({"001.jpg": [True]})
+        again._run_tasks(_job_context())
+        assert again.pipeline.calls == [], f"成功的页不该重复翻译，实际 {again.pipeline.calls}"
+    finally:
+        _cleanup()
+
+
+def test_translation_failed_page_retried_on_next_run_and_chapter_not_marked():
+    """一直失败的页：本章不标记已翻译，下次运行要自动重试这一页。"""
+    ids, library = _prepare_db(manga_count=1, chapters=2)
+    from core.task_guard import core_task_guard
+    core_task_guard.force_release()
+    try:
+        db = get_db()
+        db.set_setting("saber_translate_page_retries", "0")      # 只试 1 次，测试跑得快
+        ch_title = "Manga 0 【第1話】"
+        base = os.path.join(library, "Manga 0")
+        chapter_dir = os.path.join(base, ch_title, ch_title)
+        os.makedirs(chapter_dir, exist_ok=True)
+        open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"raw")
+        open(os.path.join(chapter_dir, "002.jpg"), "wb").write(b"raw")
+
+        worker = _translation_worker_for(chapter_dir, ch_title, base)
+        worker.pipeline = _StubPipeline({"001.jpg": [True], "002.jpg": [False]})
+        finished = []
+        worker.chapter_finished.connect(lambda cid: finished.append(cid))
+        worker._run_tasks(_job_context())
+
+        assert not finished, "有整页失败时不该把这一章标记为已翻译"
+        state = _read_state(os.path.join(base, ch_title, "Trans_" + ch_title,
+                                         ".translate_state.json"))
+        assert state["001.jpg"]["status"] == "ok"
+        assert state["002.jpg"]["status"] == "failed"
+
+        nxt = _translation_worker_for(chapter_dir, ch_title, base)
+        nxt.pipeline = _StubPipeline({"001.jpg": [True], "002.jpg": [True]})
+        finished2 = []
+        nxt.chapter_finished.connect(lambda cid: finished2.append(cid))
+        nxt._run_tasks(_job_context())
+
+        assert nxt.pipeline.calls == ["002.jpg"], \
+            f"只有上次失败的页要重试，实际 {nxt.pipeline.calls}"
+        assert finished2, "重试全部成功后这一章应标记完成"
+    finally:
+        _cleanup()
+
+
+def _job_context():
+    import threading
+    from core.tasks import JobContext, JobSpec
+    return JobContext(JobSpec(key="test:translate"), threading.Event(), lambda *a, **k: None)
+
+
+def _read_state(path):
+    import json
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def test_cover_service_resolves_local_and_respects_no_network():
+    """封面服务：本地有就用（不发请求），没有且不允许联网时明确失败。"""
+    ids, library = _prepare_db(manga_count=2, chapters=2)
+    try:
+        from app.services.covers import CoverService
+        service = CoverService()
+        ready, failed = [], []
+        service.coverReady.connect(lambda mid, path: ready.append((mid, path)))
+        service.coverFailed.connect(lambda mid, reason: failed.append((mid, reason)))
+
+        assert CoverService.resolve(ids[0]) == "", "一开始没有封面"
+
+        folder = os.path.join(library, "Manga 0")
+        os.makedirs(folder, exist_ok=True)
+        cover = os.path.join(folder, "cover.jpg")
+        with open(cover, "wb") as handle:
+            handle.write(b"\xff\xd8\xff")      # 内容不重要，存在即可
+
+        assert CoverService.resolve(ids[0]) == cover, "目录里的封面要被认出来"
+        kinds = [c.kind for c in CoverService.candidates(ids[0])]
+        assert "local" in kinds and "source" in kinds, f"候选来源要能列出，实际 {kinds}"
+
+        requested = service.request(ids[0], allow_network=False)
+        assert requested == cover and ready == [(ids[0], cover)], "本地有封面要立刻 ready"
+
+        missing = service.request(ids[1], allow_network=False)
+        assert missing is None and failed and failed[0][0] == ids[1], "没有封面又不许联网要失败"
+        assert service.pending == 0, "不允许联网时不该留在队列里"
+    finally:
+        _cleanup()
+
+
+def test_cover_service_set_cover_writes_db():
+    ids, library = _prepare_db(manga_count=1, chapters=1)
+    try:
+        from app.services.covers import CoverService
+        source = os.path.join(library, "incoming.jpg")
+        with open(source, "wb") as handle:
+            handle.write(b"\xff\xd8\xff")
+        target = CoverService.set_cover(ids[0], source)
+        assert target and os.path.exists(target), "上传的封面要复制进漫画目录"
+        assert CoverService.resolve(ids[0]) == target, "写库之后要被 resolve 认出来"
+        assert CoverService.set_cover(ids[0], os.path.join(library, "不存在.jpg")) == ""
+    finally:
+        _cleanup()
+
+
+def _run_all():
+    tests = [value for name, value in sorted(globals().items())
+             if name.startswith("test_") and callable(value)]
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print(f"  [PASS] {test.__name__}")
+        except AssertionError as error:
+            failed += 1
+            print(f"  [FAIL] {test.__name__}: {error}")
+        except Exception as error:      # noqa: BLE001
+            failed += 1
+            print(f"  [ERROR] {test.__name__}: {type(error).__name__}: {error}")
+    print(f"\n{len(tests) - failed}/{len(tests)} 项通过")
+    return failed
+
+
+if __name__ == "__main__":
+    import faulthandler
+    faulthandler.dump_traceback_later(120, exit=True)      # 挂住时打印栈并退出
+    sys.exit(1 if _run_all() else 0)

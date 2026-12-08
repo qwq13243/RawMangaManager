@@ -4,7 +4,9 @@ OpenAI 客户端辅助函数
 提供创建 OpenAI 客户端的工具函数，解决系统代理干扰本地服务访问的问题
 """
 import logging
+from ipaddress import ip_address
 from typing import Optional
+from urllib.parse import urlsplit
 from openai import OpenAI
 import httpx
 
@@ -24,9 +26,14 @@ def is_local_service(base_url: Optional[str]) -> bool:
     if not base_url:
         return False
     
-    base_url_lower = base_url.lower()
-    local_indicators = ['localhost', '127.0.0.1', '0.0.0.0', '::1']
-    return any(indicator in base_url_lower for indicator in local_indicators)
+    try:
+        host = urlsplit(base_url).hostname or ""
+        if host.rstrip(".").lower() == "localhost":
+            return True
+        address = ip_address(host)
+        return address.is_loopback or address.is_unspecified
+    except ValueError:
+        return False
 
 
 def create_openai_client(

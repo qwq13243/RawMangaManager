@@ -91,3 +91,15 @@ env/
 .env/
 .vscode/
 .idea/
+# 5. 备份与测试产物
+backups/
+*.db.pre-*
+.pytest_cache/
+.tmp_tests/
+tmp_check/
+.venv*/
+*.part
+docs/*.log
+docs/REFACTOR_PLAN.md
+# 翻译页状态清单：跟着漫画目录走，不进仓库
+.translate_state.json

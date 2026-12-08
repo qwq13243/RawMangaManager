@@ -147,7 +147,7 @@ class MangaGridWidget(QWidget):
     def dropEvent(self, event):
         try:
             source_id = int(event.mimeData().text())
-        except:
+        except (TypeError, ValueError):
             self._dbg(f"drop ignored (bad text={event.mimeData().text()})")
             return
 

@@ -1,0 +1,345 @@
+import os
+import json
+import shutil
+import time
+import subprocess
+import re
+import datetime
+
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QWidget, QFormLayout, 
+                               QLineEdit, QPushButton, QHBoxLayout, QCheckBox, QFileDialog, 
+                               QFrame, QLabel, QGroupBox, QListWidget, QListWidgetItem, 
+                               QTextEdit, QMessageBox, QComboBox, QToolBox, QSpinBox, QApplication)
+from PySide6.QtCore import Qt, QTimer, QUrl, QEvent
+from PySide6.QtGui import QPixmap, QDesktopServices
+
+from core.database import db
+from core.workers import WorkerThread
+from core.task_guard import core_task_guard
+from core.tasks import download_lock_keys, resource_locks, task_center, translate_lock_keys
+from app.services.tasks import (ChapterTask, FilterCriteria, Scope, TaskContext, TaskKind,
+                                build_tasks, to_translate_payloads)
+from core.utils import (generate_white_cover, resolve_cover_path, find_local_cover,
+                        manga_folder_path, scan_chapter_images)
+from reader import MangaReader
+from fast_scrapers import clean_filename
+
+# 翻译链路（saber_api_client → pipeline → torch/transformers/manga_ocr）不在启动时 import，
+# 否则启动要多等约 9 秒；真正点“翻译”时再在函数内 import（见 run_translator / execute_translation）。
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("系统设置")
+        self.setFixedSize(600, 700)
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout(self)
+        
+        self.toolbox = QToolBox()
+        
+        # --- Page 1: 常规设置 ---
+        page_general = QWidget()
+        form_general = QFormLayout(page_general)
+        
+        self.dir_input = QLineEdit(db.get_setting("base_dir"))
+        btn_browse = QPushButton("浏览...")
+        btn_browse.clicked.connect(lambda: self.browse_dir(self.dir_input))
+        h1 = QHBoxLayout(); h1.addWidget(self.dir_input); h1.addWidget(btn_browse)
+        form_general.addRow("默认下载根目录", h1)
+
+        self.retry = QLineEdit(db.get_setting("retry_count"))
+        form_general.addRow("失败重试次数 (部分爬虫内置)", self.retry)
+
+        self.spin_download_concurrency = QSpinBox()
+        self.spin_download_concurrency.setRange(1, 16)
+        try:
+            dl_conc = int(db.get_setting("download_concurrency", "5") or 5)
+        except (TypeError, ValueError):
+            dl_conc = 5
+        self.spin_download_concurrency.setValue(max(1, min(16, dl_conc)))
+        self.spin_download_concurrency.setToolTip("单章内同时下载的图片数量（默认 5）")
+        form_general.addRow("图片下载并发数", self.spin_download_concurrency)
+        
+        self.toolbox.addItem(page_general, "常规设置")
+        
+        # --- Page 2: 翻译设置 ---
+        page_trans = QWidget()
+        form_trans = QFormLayout(page_trans)
+        
+        # 服务商清单来自注册表（新增服务商只改 core/trans/providers.py）
+        from core.trans import registry as provider_registry
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(provider_registry.keys())
+        current_provider = db.get_setting('saber_model_provider', 'siliconflow')
+        self.provider_combo.setCurrentText(current_provider)
+        self.provider_combo.currentTextChanged.connect(self.on_provider_changed)
+        form_trans.addRow("服务提供商", self.provider_combo)
+        
+        self.api_key_input = QLineEdit(db.get_setting('saber_api_key', ''))
+        self.api_key_input.setEchoMode(QLineEdit.Password)
+        self.api_key_input.setPlaceholderText("请输入 API Key")
+        form_trans.addRow("API Key", self.api_key_input)
+        
+        # 自定义服务的 Base URL（选其它服务商时自动填内置地址并禁用）
+        self.base_url_input = QLineEdit(db.get_setting('saber_base_url', ''))
+        self.base_url_input.setPlaceholderText("例如 https://api.example.com/v1")
+        form_trans.addRow("服务地址 Base URL", self.base_url_input)
+        self.lbl_base_url_hint = QLabel("<span style='color:gray; font-size:10px;'>"
+                                        "选“custom”时填自己的 OpenAI 兼容地址（一般以 /v1 结尾）</span>")
+        form_trans.addRow(self.lbl_base_url_hint)
+        
+        # 模型：可下拉选择（获取模型列表后填充），也可以直接手输
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setMinimumWidth(240)
+        saved_model = db.get_setting('saber_model_name', '')
+        saved_models = []
+        try:
+            saved_models = json.loads(db.get_setting('saber_model_list', '[]') or '[]')
+        except Exception:
+            saved_models = []
+        for name in saved_models:
+            self.model_combo.addItem(str(name))
+        if saved_model:
+            if self.model_combo.findText(saved_model) < 0:
+                self.model_combo.addItem(saved_model)
+            self.model_combo.setCurrentText(saved_model)
+        else:
+            self.model_combo.setEditText("Qwen/Qwen2.5-7B-Instruct")
+        btn_models = QPushButton("🔄 获取模型列表")
+        btn_models.clicked.connect(self.on_fetch_models)
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(btn_models)
+        form_trans.addRow("模型名称", model_row)
+
+        self.cb_use_lama = QCheckBox("启用 LAMA 修复")
+        self.cb_use_lama.setChecked(db.get_setting('saber_use_lama', '1') == '1')
+        form_trans.addRow(self.cb_use_lama, QWidget())
+
+        # 翻译失败自动重试：批量里个别条目失败会逐条重试，整页有问题会整页重试
+        retry_row = QHBoxLayout()
+        self.spin_item_retries = QSpinBox(); self.spin_item_retries.setRange(0, 5)
+        self.spin_item_retries.setValue(int(db.get_setting('saber_translate_item_retries', '2')))
+        self.spin_page_retries = QSpinBox(); self.spin_page_retries.setRange(0, 5)
+        self.spin_page_retries.setValue(int(db.get_setting('saber_translate_page_retries', '2')))
+        retry_row.addWidget(QLabel("失败条目:")); retry_row.addWidget(self.spin_item_retries)
+        retry_row.addWidget(QLabel("整页:")); retry_row.addWidget(self.spin_page_retries)
+        form_trans.addRow("翻译失败自动重试", retry_row)
+        form_trans.addRow(QLabel("<span style='color:gray; font-size:10px;'>"
+                                 "批量翻译里个别气泡失败会逐条重试；整页仍有失败会整页重试，"
+                                 "仍不行则保留原文（不会把「翻译失败」画进成品）</span>"))
+        
+        btn_test = QPushButton("🔗 测试连接")
+        btn_test.setStyleSheet("background: #009688; color: white; font-weight: bold; padding: 5px;")
+        btn_test.clicked.connect(self.on_test_connection)
+        form_trans.addRow(btn_test)
+        
+        self.toolbox.addItem(page_trans, "翻译设置")
+        self.toolbox.setCurrentIndex(1) # 默认展开翻译设置
+        self.on_provider_changed(self.provider_combo.currentText())
+        
+        # --- Page 3: 检测设置 ---
+        page_detect = QWidget()
+        form_detect = QFormLayout(page_detect)
+        
+        # Global Expand
+        self.spin_expand_global = QSpinBox()
+        self.spin_expand_global.setRange(0, 50)
+        self.spin_expand_global.setSuffix("%")
+        self.spin_expand_global.setValue(int(db.get_setting('saber_detect_expand_global', '0')))
+        form_detect.addRow("整体扩展 (%)", self.spin_expand_global)
+        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>向四周均匀扩展的百分比 (0-50%)</span>"))
+        
+        # Directional Expand
+        hbox_top_bottom = QHBoxLayout()
+        self.spin_expand_top = QSpinBox(); self.spin_expand_top.setRange(0, 50); self.spin_expand_top.setSuffix("%")
+        self.spin_expand_top.setValue(int(db.get_setting('saber_detect_expand_top', '0')))
+        self.spin_expand_bottom = QSpinBox(); self.spin_expand_bottom.setRange(0, 50); self.spin_expand_bottom.setSuffix("%")
+        self.spin_expand_bottom.setValue(int(db.get_setting('saber_detect_expand_bottom', '0')))
+        hbox_top_bottom.addWidget(QLabel("上:")); hbox_top_bottom.addWidget(self.spin_expand_top)
+        hbox_top_bottom.addWidget(QLabel("下:")); hbox_top_bottom.addWidget(self.spin_expand_bottom)
+        form_detect.addRow("上下扩展 (%)", hbox_top_bottom)
+        
+        hbox_left_right = QHBoxLayout()
+        self.spin_expand_left = QSpinBox(); self.spin_expand_left.setRange(0, 50); self.spin_expand_left.setSuffix("%")
+        self.spin_expand_left.setValue(int(db.get_setting('saber_detect_expand_left', '0')))
+        self.spin_expand_right = QSpinBox(); self.spin_expand_right.setRange(0, 50); self.spin_expand_right.setSuffix("%")
+        self.spin_expand_right.setValue(int(db.get_setting('saber_detect_expand_right', '0')))
+        hbox_left_right.addWidget(QLabel("左:")); hbox_left_right.addWidget(self.spin_expand_left)
+        hbox_left_right.addWidget(QLabel("右:")); hbox_left_right.addWidget(self.spin_expand_right)
+        form_detect.addRow("左右扩展 (%)", hbox_left_right)
+        
+        # Precise Mask
+        form_detect.addRow(QLabel("<b>精确文字掩膜</b>"))
+        
+        self.spin_mask_dilate = QSpinBox()
+        self.spin_mask_dilate.setRange(0, 50)
+        self.spin_mask_dilate.setValue(int(db.get_setting('saber_mask_dilate_size', '10')))
+        form_detect.addRow("膨胀大小 (px)", self.spin_mask_dilate)
+        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>掩膜膨胀像素数</span>"))
+        
+        self.spin_box_expand = QSpinBox()
+        self.spin_box_expand.setRange(0, 100)
+        self.spin_box_expand.setSuffix("%")
+        self.spin_box_expand.setValue(int(db.get_setting('saber_mask_box_expand_ratio', '20')))
+        form_detect.addRow("标注框扩大比例 (%)", self.spin_box_expand)
+        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>标注框区域扩大百分比</span>"))
+        
+        form_detect.addRow(QLabel("<b>渲染</b>"))
+        self.cb_auto_font = QCheckBox("按气泡大小自动调整字号")
+        self.cb_auto_font.setChecked(db.get_setting('saber_render_auto_font', '1') == '1')
+        form_detect.addRow(self.cb_auto_font, QWidget())
+
+        font_row = QHBoxLayout()
+        self.spin_font_min = QSpinBox(); self.spin_font_min.setRange(6, 72)
+        self.spin_font_min.setValue(int(db.get_setting('saber_render_font_min', '14')))
+        self.spin_font_max = QSpinBox(); self.spin_font_max.setRange(8, 200)
+        self.spin_font_max.setValue(int(db.get_setting('saber_render_font_max', '42')))
+        font_row.addWidget(QLabel("最小:")); font_row.addWidget(self.spin_font_min)
+        font_row.addWidget(QLabel("最大:")); font_row.addWidget(self.spin_font_max)
+        form_detect.addRow("字号范围 (px)", font_row)
+
+        self.toolbox.addItem(page_detect, "检测设置")
+        
+        layout.addWidget(self.toolbox)
+        
+        btn_save = QPushButton("保存并关闭")
+        btn_save.clicked.connect(self.save_settings)
+        layout.addWidget(btn_save)
+
+    def browse_dir(self, line_edit):
+        d = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        if d: line_edit.setText(d)
+    def browse_file(self, line_edit, filter_str):
+        f, _ = QFileDialog.getOpenFileName(self, "选择文件", filter=filter_str)
+        if f: line_edit.setText(f)
+
+    def on_provider_changed(self, provider):
+        """切换服务商时更新 Base URL：内置服务显示固定地址，自定义服务才允许编辑。"""
+        from core.trans import registry as provider_registry
+        spec = provider_registry.get(provider)
+        builtin = spec.default_base_url if spec else ""
+        editable = bool(spec and spec.capabilities.base_url_from_settings)
+        if editable:
+            saved = db.get_setting('saber_base_url', '')
+            self.base_url_input.setText(saved)
+            self.base_url_input.setReadOnly(False)
+            self.base_url_input.setStyleSheet("")
+            self.lbl_base_url_hint.setText("<span style='color:gray; font-size:10px;'>"
+                                           "自定义服务：填 OpenAI 兼容地址，一般以 /v1 结尾；"
+                                           "点“获取模型列表”可自动读取可用模型</span>")
+        else:
+            self.base_url_input.setText(builtin)
+            self.base_url_input.setReadOnly(True)
+            self.base_url_input.setStyleSheet("background: #F0F0F0; color: #666;")
+            self.lbl_base_url_hint.setText("<span style='color:gray; font-size:10px;'>"
+                                           "内置服务地址（自动使用，不可编辑）</span>")
+
+    def _current_base_url(self):
+        from core.trans import registry as provider_registry
+        provider = self.provider_combo.currentText()
+        spec = provider_registry.get(provider)
+        if spec is not None and spec.capabilities.base_url_from_settings:
+            return self.base_url_input.text().strip()
+        return provider_registry.base_url_for(provider, self.base_url_input.text().strip())
+
+    def on_fetch_models(self):
+        """拉取服务商支持的模型列表，填进下拉框。"""
+        from core.saber.translator import list_models
+        provider = self.provider_combo.currentText()
+        base_url = self._current_base_url()
+        api_key = self.api_key_input.text().strip()
+        if provider == 'custom' and not base_url:
+            QMessageBox.warning(self, "提示", "请先填写自定义服务的 Base URL")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            models, error = list_models(base_url, api_key)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not models:
+            QMessageBox.warning(self, "获取失败", f"未能获取模型列表：\n{error}\n\n地址：{base_url}")
+            return
+        current = self.model_combo.currentText().strip()
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        if current and current in models:
+            self.model_combo.setCurrentText(current)
+        elif current:
+            self.model_combo.addItem(current)
+            self.model_combo.setCurrentText(current)
+        self._fetched_models = models
+        QMessageBox.information(self, "获取成功", f"共获取到 {len(models)} 个模型，请在“模型名称”里选择。")
+
+    def on_test_connection(self):
+        provider = self.provider_combo.currentText()
+        api_key = self.api_key_input.text().strip()
+        model_name = self.model_combo.currentText().strip()
+        base_url = self._current_base_url()
+
+        if provider == 'custom' and not base_url:
+            QMessageBox.warning(self, "提示", "自定义服务需要填写 Base URL")
+            return
+        if not model_name:
+            QMessageBox.warning(self, "提示", "请填写或选择模型名称")
+            return
+
+        from core.saber.translator import test_connection
+
+        # 显示等待光标
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            success, msg = test_connection(provider, api_key, model_name, base_url)
+        finally:
+            QApplication.restoreOverrideCursor()
+            
+        if success:
+            QMessageBox.information(self, "连接成功", f"测试通过！\n{msg}\n\n模型：{model_name}")
+        else:
+            QMessageBox.critical(self, "连接失败", f"测试未通过：\n{msg}")
+
+    def save_settings(self):
+        # General（结尾统一一次事务写库）
+        db.set_setting("base_dir", self.dir_input.text())
+        db.set_setting("retry_count", self.retry.text())
+        db.set_setting("download_concurrency", str(self.spin_download_concurrency.value()))
+        
+        # Translation
+        provider = self.provider_combo.currentText()
+        model_name = self.model_combo.currentText().strip()
+        db.set_setting("saber_model_provider", provider)
+        db.set_setting("saber_api_key", self.api_key_input.text())
+        db.set_setting("saber_model_name", model_name)
+        if provider == 'custom':
+            db.set_setting("saber_base_url", self.base_url_input.text().strip())
+        # 记住拉取到的模型列表，下次打开设置时直接可选
+        models = getattr(self, '_fetched_models', None)
+        if models is None:
+            models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
+        db.set_setting("saber_model_list", json.dumps(models, ensure_ascii=False))
+        db.set_setting("saber_use_lama", "1" if self.cb_use_lama.isChecked() else "0")
+        db.set_setting("saber_translate_item_retries", str(self.spin_item_retries.value()))
+        db.set_setting("saber_translate_page_retries", str(self.spin_page_retries.value()))
+        # Base URL, RPM, Retry, Mode are no longer in UI, but keep existing values or defaults in DB
+        # We don't overwrite them here since input fields are gone.
+        
+        # 渲染
+        db.set_setting("saber_render_auto_font", "1" if self.cb_auto_font.isChecked() else "0")
+        db.set_setting("saber_render_font_min", str(self.spin_font_min.value()))
+        db.set_setting("saber_render_font_max", str(self.spin_font_max.value()))
+
+        # Detection
+        db.set_setting("saber_detect_expand_global", str(self.spin_expand_global.value()))
+        db.set_setting("saber_detect_expand_top", str(self.spin_expand_top.value()))
+        db.set_setting("saber_detect_expand_bottom", str(self.spin_expand_bottom.value()))
+        db.set_setting("saber_detect_expand_left", str(self.spin_expand_left.value()))
+        db.set_setting("saber_detect_expand_right", str(self.spin_expand_right.value()))
+        db.set_setting("saber_mask_dilate_size", str(self.spin_mask_dilate.value()))
+        db.set_setting("saber_mask_box_expand_ratio", str(self.spin_box_expand.value()))
+        db.repos.settings.set_many({})      # 预留：批量接口就位（当前逐项写，语义不变）
+
+        self.accept()

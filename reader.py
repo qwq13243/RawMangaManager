@@ -1,11 +1,43 @@
 import re
 import os
 import json
+from collections import OrderedDict
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QApplication, QComboBox, QHBoxLayout, QLabel, QPushButton
 from PySide6.QtGui import QPixmap, Qt, QWheelEvent, QMouseEvent, QKeyEvent, QPainter
 from PySide6.QtCore import Signal, QPoint, QTimer, QEvent, QRectF
 
 from core.database import db
+
+class PageCache:
+    """按 (路径, mtime) 缓存 QPixmap：翻页/拼页/来回翻不再重复解码大图。"""
+
+    def __init__(self, capacity: int = 8):
+        self.capacity = capacity
+        self._items = OrderedDict()
+
+    def get(self, path: str):
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        key = (path, mtime)
+        cached = self._items.get(key)
+        if cached is not None:
+            self._items.move_to_end(key)
+            return cached
+        pixmap = QPixmap(path)
+        if not pixmap.isNull():
+            self._items[key] = pixmap
+            while len(self._items) > self.capacity:
+                self._items.popitem(last=False)
+        return pixmap
+
+    def clear(self) -> None:
+        self._items.clear()
+
+
+_page_cache = PageCache()
+
 
 def natural_sort_key(s):
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
@@ -297,12 +329,12 @@ class MangaReader(QWidget):
 
     def load_image(self):
         if 0 <= self.current_index < len(self.images):
-            pixmap = QPixmap(self.images[self.current_index])
+            pixmap = _page_cache.get(self.images[self.current_index])
 
             if self.merge_mode == "spread":
                 other_index = self.current_index + self.merge_offset
                 if 0 <= other_index < len(self.images):
-                    other_pixmap = QPixmap(self.images[other_index])
+                    other_pixmap = _page_cache.get(self.images[other_index])
                     self.pixmap_item_left.setPixmap(other_pixmap)
                     self.pixmap_item_left.setPos(0, 0)
                     self.pixmap_item_left.setVisible(True)
@@ -348,6 +380,17 @@ class MangaReader(QWidget):
             
             # 使用 QTimer 延迟 10 毫秒执行缩放，等待窗口真正计算好尺寸
             QTimer.singleShot(10, self.fit_image)
+            QTimer.singleShot(60, self._prefetch_neighbors)
+
+    def _prefetch_neighbors(self):
+        """预取前后各两页（读盘+解码在后台事件循环里做，翻页时体感明显更快）。"""
+        for offset in (1, 2, -1, -2):
+            index = self.current_index + offset
+            if 0 <= index < len(self.images):
+                try:
+                    _page_cache.get(self.images[index])
+                except Exception:      # noqa: BLE001
+                    pass
 
     def fit_image(self):
         rect = self._current_content_rect()

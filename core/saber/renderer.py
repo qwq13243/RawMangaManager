@@ -1015,7 +1015,7 @@ def draw_multiline_text_vertical(draw, text, font, x, y, max_height,
                 char_width = bbox[2] - bbox[0]
                 if char_width > max_char_width:
                     max_char_width = char_width
-            except:
+            except Exception:      # noqa: BLE001
                 pass
         line_max_widths.append(max_char_width)
 

@@ -1,10 +1,12 @@
 import logging
 import time
-import requests
 import json
 import re
 import os
-from .openai_helpers import create_openai_client
+from core.http import HttpPolicy, build_session, describe_error
+from core.http import request as http_request
+from core.ratelimit import RateLimiter, RetryPolicy, parse_retry_after
+from core.trans import RequestContext, TextRequest, registry as provider_registry
 from . import config as constants
 
 logger = logging.getLogger("SaberTranslator")
@@ -14,10 +16,13 @@ class TranslationParseException(Exception):
     """批量翻译响应解析失败异常，触发重试"""
     pass
 
-# --- RPM Limiting Globals for Translation ---
-_translation_rpm_last_reset_time_container = [0]
-_translation_rpm_request_count_container = [0]
-# ------------------------------------------
+# --- 限流与重试（线程安全）---
+_limiter = RateLimiter(0)            # 速率由每次调用按设置动态调整
+_limiter_lock = __import__("threading").Lock()
+_http_policy = HttpPolicy(timeout=(10.0, 60.0), max_attempts=2)
+_http_session = build_session(policy=_http_policy)
+_retry_policy = RetryPolicy(max_attempts=3, base_delay=1.0, max_delay=20.0)
+# ------------------------------------
 
 def _enforce_rpm_limit(rpm_limit: int, service_name: str, last_reset_time_ref: list, request_count_ref: list):
     """
@@ -146,12 +151,21 @@ def _parse_batch_response(response_text, expected_count):
         
     return final_list
 
+def _is_failed_result(text) -> bool:
+    """判断一条翻译结果算不算失败（空 / 占位符 / 报错前缀）。"""
+    value = str(text or "").strip()
+    if not value:
+        return True
+    return ("翻译失败" in value) or value.startswith("【翻译失败") or value.startswith("翻译失败:")
+
+
 def translate_batch_text(text_list, target_language, model_provider, 
                           api_key=None, model_name=None, prompt_content=None, 
                           use_json_format=False, custom_base_url=None,
                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
-                          glossary: str = ""):
+                          glossary: str = "",
+                          item_retries: int = 2):
     """
     批量翻译文本列表。
     """
@@ -222,7 +236,48 @@ def translate_batch_text(text_list, target_language, model_provider,
     final_output = [""] * len(text_list)
     for i, valid_idx in enumerate(valid_indices):
         final_output[valid_idx] = parsed_results_list[i]
-        
+
+    # ---- 失败项自动重试 ----
+    # 批量请求有一个通病：一条崩了/漏了，整批的对应位置都会变成"【翻译失败】"。
+    # 这里把失败项挑出来逐条重试（单条走 translate_single_text，自带超时/重试/退避），
+    # 仍然失败才会把原文留给渲染阶段（不会把占位符画进成品图）。
+    rounds = max(0, int(item_retries or 0))
+    for attempt in range(1, rounds + 1):
+        failed_positions = [pos for pos, valid_idx in enumerate(valid_indices)
+                            if _is_failed_result(final_output[valid_idx])]
+        if not failed_positions:
+            break
+        logger.warning("批量翻译有 %d/%d 条失败，开始第 %d/%d 轮逐条重试",
+                       len(failed_positions), len(valid_texts), attempt, rounds)
+        if attempt > 1:
+            time.sleep(min(2.0 * attempt, 6.0))      # 第二轮起稍微等一下，避免连续打服务
+        recovered = 0
+        for pos in failed_positions:
+            single = translate_single_text(
+                valid_texts[pos],
+                target_language,
+                model_provider,
+                api_key,
+                model_name,
+                prompt_content=system_prompt,
+                use_json_format=False,
+                custom_base_url=custom_base_url,
+                rpm_limit_translation=rpm_limit_translation,
+                max_retries=max(1, int(max_retries)),
+            )
+            if not _is_failed_result(single):
+                final_output[valid_indices[pos]] = str(single).strip()
+                recovered += 1
+        logger.info("第 %d 轮逐条重试完成：恢复 %d 条", attempt, recovered)
+        if recovered == 0:
+            break        # 一条都没救回来，再试也是浪费
+        if recovered == len(failed_positions):
+            break        # 全部恢复，收工
+
+    remaining = sum(1 for value in final_output if _is_failed_result(value))
+    if remaining:
+        logger.warning("批量翻译仍有 %d/%d 条失败（渲染时会保留原文）", remaining, len(valid_texts))
+
     return final_output
 
 def translate_single_text(text, target_language, model_provider, 
@@ -232,6 +287,9 @@ def translate_single_text(text, target_language, model_provider,
                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES):
     """
     使用指定的大模型翻译单段文本。
+
+    服务商差异全部由 `core/trans` 的 adapter 承担（新增一家 = 一个 adapter 文件 + 一行注册），
+    这里只负责：参数校验 → 限流 → 重试/退避 → JSON 字段提取。
     """
     if not text or not text.strip():
         return ""
@@ -246,7 +304,6 @@ def translate_single_text(text, target_language, model_provider,
         # 如果用户传入了自定义提示词但不是JSON格式，给出警告
         logger.warning("期望JSON格式输出，但提供的翻译提示词可能不是JSON格式。")
 
-
     logger.info(f"开始翻译文本: '{text[:30]}...' (服务商: {model_provider}, RPM: {rpm_limit_translation if rpm_limit_translation > 0 else '无'}, 重试: {max_retries})")
     
     # Pre-check API Key for common issues
@@ -256,203 +313,36 @@ def translate_single_text(text, target_language, model_provider,
             logger.error("API Key contains non-ASCII characters. Please check your input.")
             return "翻译失败: API Key contains non-ASCII characters"
 
+    # 服务商 → adapter（未注册或未实现的在第一次请求前就明确报错，不再等到网络超时）
+    spec = provider_registry.get(model_provider)
+    adapter = provider_registry.create(model_provider)
+    if adapter is None:
+        message = (f"不支持的翻译提供商: {model_provider}" if spec is None
+                   else f"{spec.label} 尚未实现")
+        logger.error(message)
+        return f"翻译失败: {message}"
+
     retry_count = 0
     translated_text = "【翻译失败】请检查日志"
 
-    # --- RPM Enforcement ---
-    _enforce_rpm_limit(
-        rpm_limit_translation,
-        f"Translation ({model_provider})",
-        _translation_rpm_last_reset_time_container,
-        _translation_rpm_request_count_container
-    )
-    # ---------------------
+    # 限流：每次请求前都要过（旧实现只在循环外过一次，重试绕开了限流）
+    if rpm_limit_translation and rpm_limit_translation > 0:
+        with _limiter_lock:
+            _limiter.reconfigure(rpm_limit_translation)
+
+    request = TextRequest(text=text, system_prompt=prompt_content,
+                          model=model_name or spec.default_model,
+                          target_language=target_language)
+    ctx = RequestContext(api_key=api_key or "",
+                         base_url=custom_base_url or spec.default_base_url,
+                         policy=_http_policy, session=_http_session)
 
     while retry_count < max_retries:
         try:
-            # 优先使用传入的 base_url (来自 config.base_url 的自动切换逻辑)
-            # 如果没有传入，则使用硬编码默认值作为后备
-            
-            if model_provider == 'siliconflow':
-                # SiliconFlow (硅基流动) 使用 OpenAI 兼容 API
-                if not api_key:
-                    raise ValueError("SiliconFlow需要API Key")
-                base_url = custom_base_url or "https://api.siliconflow.cn/v1"
-                client = create_openai_client(api_key=api_key, base_url=base_url)
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": prompt_content},
-                        {"role": "user", "content": text},
-                    ]
-                )
-                translated_text = response.choices[0].message.content.strip()
-                
-            elif model_provider == 'deepseek':
-                # DeepSeek 也使用 OpenAI 兼容 API
-                if not api_key:
-                    raise ValueError("DeepSeek需要API Key")
-                base_url = custom_base_url or "https://api.deepseek.com/v1"
-                client = create_openai_client(api_key=api_key, base_url=base_url)
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": prompt_content},
-                        {"role": "user", "content": text},
-                    ]
-                )
-                translated_text = response.choices[0].message.content.strip()
-                
-            elif model_provider == 'volcano':
-                # 火山引擎，也使用 OpenAI 兼容 API
-                if not api_key: raise ValueError("火山引擎需要 API Key")
-                base_url = custom_base_url or "https://ark.cn-beijing.volces.com/api/v3"
-                client = create_openai_client(api_key=api_key, base_url=base_url)
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": prompt_content},
-                        {"role": "user", "content": text},
-                    ]
-                )
-                translated_text = response.choices[0].message.content.strip()
+            if rpm_limit_translation and rpm_limit_translation > 0:
+                _limiter.acquire()
 
-            elif model_provider == 'caiyun':
-                if not api_key: raise ValueError("彩云小译需要 API Key")
-                base_url = custom_base_url or "http://api.interpreter.caiyunai.com/v1"
-                # Remove trailing slash if exists to avoid double slash issues, 
-                # but requests usually handles it well. 
-                # Caiyun endpoint is /translator
-                if base_url.endswith("/"): base_url = base_url[:-1]
-                url = f"{base_url}/translator"
-                
-                # 确定翻译方向，默认为 auto2zh（自动检测源语言翻译到中文）
-                trans_type = "auto2zh"
-                if target_language == 'en':
-                    trans_type = "zh2en"
-                elif target_language == 'ja':
-                    trans_type = "zh2ja"
-                # 也可以基于源语言确定翻译方向
-                if 'japan' in str(model_name) or 'ja' in str(model_name):
-                    trans_type = "ja2zh"
-                elif 'en' in str(model_name):
-                    trans_type = "en2zh"
-                
-                headers = {
-                    "Content-Type": "application/json",
-                    "X-Authorization": f"token {api_key}"
-                }
-                payload = {
-                    "source": [text],
-                    "trans_type": trans_type,
-                    "request_id": f"comic_translator_{int(time.time())}",
-                    "detect": True,
-                    "media": "text"
-                }
-                
-                response = requests.post(url, headers=headers, json=payload)
-                response.raise_for_status()
-                result = response.json()
-                if "target" in result and len(result["target"]) > 0:
-                    translated_text = result["target"][0].strip()
-                else:
-                    raise ValueError(f"彩云小译返回格式错误: {result}")
-
-            elif model_provider == 'sakura':
-                base_url = custom_base_url or "http://localhost:8080/v1"
-                if base_url.endswith("/"): base_url = base_url[:-1]
-                url = f"{base_url}/chat/completions"
-                
-                headers = {"Content-Type": "application/json"}
-                sakura_prompt = "你是一个轻小说翻译模型，可以流畅通顺地以日本轻小说的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。"
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": sakura_prompt},
-                        {"role": "user", "content": f"将下面的日文文本翻译成中文：{text}"}
-                    ]
-                }
-                response = requests.post(url, headers=headers, json=payload)
-                response.raise_for_status()
-                result = response.json()
-                choices = result.get('choices', [])
-                if not choices:
-                    raise ValueError("Sakura 返回空 choices")
-                translated_text = choices[0]['message']['content'].strip()
-
-            elif model_provider == 'ollama':
-                base_url = custom_base_url or "http://localhost:11434/api"
-                if base_url.endswith("/"): base_url = base_url[:-1]
-                url = f"{base_url}/chat"
-                
-                payload = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": prompt_content},
-                        {"role": "user", "content": text}
-                    ],
-                    "stream": False
-                }
-                response = requests.post(url, json=payload)
-                response.raise_for_status()
-                result = response.json()
-                if "message" in result and "content" in result["message"]:
-                    translated_text = result["message"]["content"].strip()
-                else:
-                    raise ValueError(f"Ollama返回格式错误: {result}")
-                    
-            elif model_provider == constants.BAIDU_TRANSLATE_ENGINE_ID:
-                # 百度翻译API - 暂未实现接口
-                raise NotImplementedError("百度翻译接口尚未移植")
-            
-            elif model_provider == constants.YOUDAO_TRANSLATE_ENGINE_ID:
-                # 有道翻译API - 暂未实现接口
-                raise NotImplementedError("有道翻译接口尚未移植")
-
-            elif model_provider.lower() == 'gemini':
-                if not api_key:
-                    raise ValueError("Gemini 需要 API Key")
-                if not model_name:
-                    raise ValueError("Gemini 需要模型名称 (例如 gemini-1.5-flash-latest)")
-
-                client = create_openai_client(
-                    api_key=api_key,
-                    base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
-                )
-                
-                gemini_messages = []
-                if prompt_content:
-                    gemini_messages.append({"role": "system", "content": prompt_content})
-                gemini_messages.append({"role": "user", "content": text}) 
-
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=gemini_messages,
-                )
-                translated_text = response.choices[0].message.content.strip()
-
-            elif model_provider == constants.CUSTOM_OPENAI_PROVIDER_ID:
-                # Custom uses passed base_url (which comes from config.base_url which checks DB for 'custom')
-                if not api_key:
-                    raise ValueError("自定义 OpenAI 兼容服务需要 API Key")
-                
-                # Note: custom_base_url is already resolved in pipeline.py/config.py, 
-                # but if it's somehow empty here, we raise error
-                if not custom_base_url:
-                    raise ValueError("自定义 OpenAI 兼容服务需要 Base URL")
-
-                logger.info(f"使用自定义 OpenAI 兼容服务: Base URL='{custom_base_url}', Model='{model_name}'")
-                client = create_openai_client(api_key=api_key, base_url=custom_base_url)
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": prompt_content},
-                        {"role": "user", "content": text},
-                    ],
-                )
-                translated_text = response.choices[0].message.content.strip()
-            else:
-                raise ValueError(f"不支持的翻译提供商: {model_provider}")
+            translated_text = adapter.translate_text(request, ctx)
 
             # 解析JSON格式（如果需要）
             if use_json_format:
@@ -467,13 +357,67 @@ def translate_single_text(text, target_language, model_provider,
                 # Special case for test_connection
                 return f"翻译失败: {str(e)}"
                 
-            logger.error(f"翻译失败 (尝试 {retry_count}/{max_retries}): {e}")
+            logger.error(f"翻译失败 (尝试 {retry_count}/{max_retries}): {describe_error(e)}")
             if retry_count >= max_retries:
                 logger.error("达到最大重试次数，翻译失败。")
                 return f"翻译失败: {str(e)}"
-            time.sleep(1) # 重试前等待
+            retry_after = parse_retry_after(getattr(getattr(e, "response", None), "headers", {}).get("Retry-After")
+                                            if getattr(e, "response", None) is not None else None)
+            delay = _retry_policy.delay_for(retry_count, retry_after)
+            logger.info("等待 %.1fs 后重试", delay)
+            time.sleep(delay)
 
     return translated_text
+
+def list_models(base_url, api_key=None, timeout=10):
+    """获取 OpenAI 兼容服务的模型列表（GET {base_url}/models）。
+
+    返回 (models, error)：成功时 error 为空字符串；失败时 models 为空列表。
+    只在设置界面的“获取模型列表”按钮里用，方便自定义服务选择模型。
+    """
+    if not base_url:
+        return [], "未填写 Base URL"
+    base = str(base_url).strip().rstrip('/')
+    if not base.lower().startswith('http'):
+        return [], "Base URL 需要以 http:// 或 https:// 开头"
+
+    candidates = [base]
+    if not base.lower().endswith('/v1') and '/v1' not in base.lower():
+        candidates.append(base + '/v1')
+    # ollama 的模型列表在 /api/tags
+    if base.lower().endswith('/api'):
+        candidates.append(base + '/tags')
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    policy = HttpPolicy(timeout=(min(10.0, float(timeout)), float(timeout)), max_attempts=1)
+    last_error = ""
+    for candidate in candidates:
+        try:
+            resp = http_request(_http_session, "GET", f"{candidate}/models", headers=headers,
+                                policy=policy)
+            if resp.status_code != 200:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:150]}"
+                continue
+            data = resp.json()
+            raw_items = data.get("data") if isinstance(data, dict) else None
+            if raw_items is None and isinstance(data, dict):
+                raw_items = data.get("models") or data.get("model") or []
+            models = []
+            for item in raw_items or []:
+                if isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or item.get("model")
+                else:
+                    name = str(item)
+                if name:
+                    models.append(str(name))
+            models = sorted(set(models))
+            if models:
+                return models, ""
+            last_error = "服务返回了空模型列表"
+        except Exception as e:
+            last_error = describe_error(e)
+    return [], last_error or "获取模型列表失败"
+
 
 def test_connection(model_provider, api_key=None, model_name=None, base_url=None):
     """

@@ -19,16 +19,11 @@ PROJECT_TO_BAIDU_TRANSLATE_LANG_MAP = {'zh': 'zh', 'en': 'en', 'ja': 'jp'}
 PROJECT_TO_YOUDAO_TRANSLATE_LANG_MAP = {'zh': 'zh-CHS', 'en': 'en', 'ja': 'ja'}
 DEFAULT_FILL_COLOR = (255, 255, 255)
 
-# Provider Base URLs (Auto-switch)
-PROVIDER_BASE_URLS = {
-    'siliconflow': 'https://api.siliconflow.cn/v1',
-    'deepseek': 'https://api.deepseek.com/v1',
-    'volcano': 'https://ark.cn-beijing.volces.com/api/v3',
-    'gemini': 'https://generativelanguage.googleapis.com/v1beta/openai/',
-    'sakura': 'http://localhost:8080/v1',
-    'ollama': 'http://localhost:11434/api',
-    'caiyun': 'http://api.interpreter.caiyunai.com/v1'
-}
+# Provider Base URLs：由 core.trans 的服务商注册表派生（唯一真源，别在这里加硬编码）
+from core.trans import registry as _provider_registry
+
+PROVIDER_BASE_URLS = {spec.key: spec.default_base_url for spec in _provider_registry.all()
+                      if spec.default_base_url}
 
 # Rendering Constants
 DEFAULT_FONT_RELATIVE_PATH = 'msyh.ttc' # Use Microsoft YaHei as default on Windows
@@ -51,13 +46,10 @@ class SaberConfig:
     
     @property
     def base_url(self):
-        # Auto-switch logic: if provider is in known list, use default URL
-        # unless it's 'custom', then use stored base_url
-        provider = self.model_provider
-        if provider == 'custom':
-            return db.get_setting('saber_base_url', '')
-        # Return default URL for the provider if available, otherwise fallback
-        return PROVIDER_BASE_URLS.get(provider, '')
+        # 地址决策统一走服务商注册表（不再各处硬编码 / 判断 custom）
+        from core.trans import registry as provider_registry
+        return provider_registry.base_url_for(self.model_provider,
+                                              db.get_setting('saber_base_url', ''))
         
     @property
     def model_name(self):
@@ -107,5 +99,29 @@ class SaberConfig:
     @property
     def translation_mode(self):
         return db.get_setting('saber_translation_mode', 'page')
-    
+
+    # ---- 渲染相关（自动字号从主流程接回来了）----
+    @property
+    def render_auto_font(self):
+        return db.get_setting('saber_render_auto_font', '1') == '1'
+
+    @property
+    def render_font_min(self):
+        return int(db.get_setting('saber_render_font_min', '14'))
+
+    @property
+    def render_font_max(self):
+        return int(db.get_setting('saber_render_font_max', '42'))
+
+    # ---- 失败重试 ----
+    @property
+    def translate_item_retries(self):
+        """批量翻译里"某几条失败"时的逐条重试轮数。"""
+        return max(0, int(db.get_setting('saber_translate_item_retries', '2')))
+
+    @property
+    def translate_page_retries(self):
+        """整页翻译失败（或该页有气泡失败）时的整页重试次数。"""
+        return max(0, int(db.get_setting('saber_translate_page_retries', '2')))
+
 config = SaberConfig()

@@ -1,9 +1,11 @@
 import os
+import json
 import shutil
 import time
 import subprocess
 import re
 import datetime
+from pathlib import Path
 
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QWidget, QFormLayout, 
                                QLineEdit, QPushButton, QHBoxLayout, QCheckBox, QFileDialog, 
@@ -13,196 +15,41 @@ from PySide6.QtCore import Qt, QTimer, QUrl, QEvent
 from PySide6.QtGui import QPixmap, QDesktopServices
 
 from core.database import db
-from core.workers import WorkerThread, ServerCheckWorker
+from core.workers import WorkerThread
 from core.task_guard import core_task_guard
-from core.utils import generate_white_cover
-from saber_api_client import TranslationWorker
+from core.tasks import (download_lock_keys, is_alive, resource_locks, task_center,
+                        translate_lock_keys)
+from app.services.tasks import (ChapterTask, FilterCriteria, Scope, TaskContext, TaskKind,
+                                build_tasks, download_watermark, to_chapter_task, to_translate_payloads)
+from ui.i18n import tr
+from core.utils import (generate_white_cover, resolve_cover_path, find_local_cover,
+                        manga_folder_path)
 from reader import MangaReader
 from fast_scrapers import clean_filename
 
-class SettingsDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("系统设置")
-        self.setFixedSize(600, 700)
-        self.init_ui()
+# 翻译链路（saber_api_client → pipeline → torch/transformers/manga_ocr）不在启动时 import，
+# 否则启动要多等约 9 秒；真正点“翻译”时再在函数内 import（见 run_translator / execute_translation）。
 
-    def init_ui(self):
-        layout = QVBoxLayout(self)
-        
-        self.toolbox = QToolBox()
-        
-        # --- Page 1: 常规设置 ---
-        page_general = QWidget()
-        form_general = QFormLayout(page_general)
-        
-        self.dir_input = QLineEdit(db.get_setting("base_dir"))
-        btn_browse = QPushButton("浏览...")
-        btn_browse.clicked.connect(lambda: self.browse_dir(self.dir_input))
-        h1 = QHBoxLayout(); h1.addWidget(self.dir_input); h1.addWidget(btn_browse)
-        form_general.addRow("默认下载根目录", h1)
+# 三个对话框拆成了独立模块；这里保留同名导出，旧的 `from ui.dialogs import SettingsDialog, AddMangaDialog, DetailDialog` 继续可用。
+from ui.add_manga_dialog import AddMangaDialog      # noqa: F401
+from ui.settings_dialog import SettingsDialog       # noqa: F401
 
-        self.retry = QLineEdit(db.get_setting("retry_count"))
-        form_general.addRow("失败重试次数 (部分爬虫内置)", self.retry)
-        
-        self.toolbox.addItem(page_general, "常规设置")
-        
-        # --- Page 2: 翻译设置 ---
-        page_trans = QWidget()
-        form_trans = QFormLayout(page_trans)
-        
-        self.provider_combo = QComboBox()
-        self.provider_combo.addItems(['siliconflow', 'deepseek', 'volcano', 'caiyun', 'gemini', 'sakura', 'ollama', 'custom'])
-        current_provider = db.get_setting('saber_model_provider', 'siliconflow')
-        self.provider_combo.setCurrentText(current_provider)
-        form_trans.addRow("服务提供商", self.provider_combo)
-        
-        self.api_key_input = QLineEdit(db.get_setting('saber_api_key', ''))
-        self.api_key_input.setEchoMode(QLineEdit.Password)
-        self.api_key_input.setPlaceholderText("请输入 API Key")
-        form_trans.addRow("API Key", self.api_key_input)
-        
-        self.model_name_input = QLineEdit(db.get_setting('saber_model_name', 'Qwen/Qwen2.5-7B-Instruct'))
-        form_trans.addRow("模型名称", self.model_name_input)
-
-        self.cb_use_lama = QCheckBox("启用 LAMA 修复")
-        self.cb_use_lama.setChecked(db.get_setting('saber_use_lama', '1') == '1')
-        form_trans.addRow(self.cb_use_lama, QWidget())
-        
-        btn_test = QPushButton("🔗 测试连接")
-        btn_test.setStyleSheet("background: #009688; color: white; font-weight: bold; padding: 5px;")
-        btn_test.clicked.connect(self.on_test_connection)
-        form_trans.addRow(btn_test)
-        
-        self.toolbox.addItem(page_trans, "翻译设置")
-        self.toolbox.setCurrentIndex(1) # 默认展开翻译设置
-        
-        # --- Page 3: 检测设置 ---
-        page_detect = QWidget()
-        form_detect = QFormLayout(page_detect)
-        
-        # Global Expand
-        self.spin_expand_global = QSpinBox()
-        self.spin_expand_global.setRange(0, 50)
-        self.spin_expand_global.setSuffix("%")
-        self.spin_expand_global.setValue(int(db.get_setting('saber_detect_expand_global', '0')))
-        form_detect.addRow("整体扩展 (%)", self.spin_expand_global)
-        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>向四周均匀扩展的百分比 (0-50%)</span>"))
-        
-        # Directional Expand
-        hbox_top_bottom = QHBoxLayout()
-        self.spin_expand_top = QSpinBox(); self.spin_expand_top.setRange(0, 50); self.spin_expand_top.setSuffix("%")
-        self.spin_expand_top.setValue(int(db.get_setting('saber_detect_expand_top', '0')))
-        self.spin_expand_bottom = QSpinBox(); self.spin_expand_bottom.setRange(0, 50); self.spin_expand_bottom.setSuffix("%")
-        self.spin_expand_bottom.setValue(int(db.get_setting('saber_detect_expand_bottom', '0')))
-        hbox_top_bottom.addWidget(QLabel("上:")); hbox_top_bottom.addWidget(self.spin_expand_top)
-        hbox_top_bottom.addWidget(QLabel("下:")); hbox_top_bottom.addWidget(self.spin_expand_bottom)
-        form_detect.addRow("上下扩展 (%)", hbox_top_bottom)
-        
-        hbox_left_right = QHBoxLayout()
-        self.spin_expand_left = QSpinBox(); self.spin_expand_left.setRange(0, 50); self.spin_expand_left.setSuffix("%")
-        self.spin_expand_left.setValue(int(db.get_setting('saber_detect_expand_left', '0')))
-        self.spin_expand_right = QSpinBox(); self.spin_expand_right.setRange(0, 50); self.spin_expand_right.setSuffix("%")
-        self.spin_expand_right.setValue(int(db.get_setting('saber_detect_expand_right', '0')))
-        hbox_left_right.addWidget(QLabel("左:")); hbox_left_right.addWidget(self.spin_expand_left)
-        hbox_left_right.addWidget(QLabel("右:")); hbox_left_right.addWidget(self.spin_expand_right)
-        form_detect.addRow("左右扩展 (%)", hbox_left_right)
-        
-        # Precise Mask
-        form_detect.addRow(QLabel("<b>精确文字掩膜</b>"))
-        
-        self.spin_mask_dilate = QSpinBox()
-        self.spin_mask_dilate.setRange(0, 50)
-        self.spin_mask_dilate.setValue(int(db.get_setting('saber_mask_dilate_size', '10')))
-        form_detect.addRow("膨胀大小 (px)", self.spin_mask_dilate)
-        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>掩膜膨胀像素数</span>"))
-        
-        self.spin_box_expand = QSpinBox()
-        self.spin_box_expand.setRange(0, 100)
-        self.spin_box_expand.setSuffix("%")
-        self.spin_box_expand.setValue(int(db.get_setting('saber_mask_box_expand_ratio', '20')))
-        form_detect.addRow("标注框扩大比例 (%)", self.spin_box_expand)
-        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>标注框区域扩大百分比</span>"))
-        
-        self.toolbox.addItem(page_detect, "检测设置")
-        
-        layout.addWidget(self.toolbox)
-        
-        btn_save = QPushButton("保存并关闭")
-        btn_save.clicked.connect(self.save_settings)
-        layout.addWidget(btn_save)
-
-    def browse_dir(self, line_edit):
-        d = QFileDialog.getExistingDirectory(self, "选择文件夹")
-        if d: line_edit.setText(d)
-    def browse_file(self, line_edit, filter_str):
-        f, _ = QFileDialog.getOpenFileName(self, "选择文件", filter=filter_str)
-        if f: line_edit.setText(f)
-
-    def on_test_connection(self):
-        provider = self.provider_combo.currentText()
-        api_key = self.api_key_input.text().strip()
-        model_name = self.model_name_input.text().strip()
-        
-        # 自动获取 Base URL
-        from core.saber.config import PROVIDER_BASE_URLS
-        base_url = PROVIDER_BASE_URLS.get(provider, "")
-        
-        # 如果是 custom，尝试从数据库获取（虽然界面上没法改了，但为了兼容性）
-        if provider == 'custom':
-            base_url = db.get_setting('saber_base_url', '')
-            if not base_url:
-                QMessageBox.warning(self, "提示", "自定义服务需要在配置文件中预先设置 Base URL")
-                return
-
-        from core.saber.translator import test_connection
-        
-        # 显示等待光标
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            success, msg = test_connection(provider, api_key, model_name, base_url)
-        finally:
-            QApplication.restoreOverrideCursor()
-            
-        if success:
-            QMessageBox.information(self, "连接成功", f"测试通过！\n{msg}")
-        else:
-            QMessageBox.critical(self, "连接失败", f"测试未通过：\n{msg}")
-
-    def save_settings(self):
-        # General
-        db.set_setting("base_dir", self.dir_input.text())
-        db.set_setting("retry_count", self.retry.text())
-        
-        # Translation
-        db.set_setting("saber_model_provider", self.provider_combo.currentText())
-        db.set_setting("saber_api_key", self.api_key_input.text())
-        db.set_setting("saber_model_name", self.model_name_input.text())
-        db.set_setting("saber_use_lama", "1" if self.cb_use_lama.isChecked() else "0")
-        # Base URL, RPM, Retry, Mode are no longer in UI, but keep existing values or defaults in DB
-        # We don't overwrite them here since input fields are gone.
-        
-        # Detection
-        db.set_setting("saber_detect_expand_global", str(self.spin_expand_global.value()))
-        db.set_setting("saber_detect_expand_top", str(self.spin_expand_top.value()))
-        db.set_setting("saber_detect_expand_bottom", str(self.spin_expand_bottom.value()))
-        db.set_setting("saber_detect_expand_left", str(self.spin_expand_left.value()))
-        db.set_setting("saber_detect_expand_right", str(self.spin_expand_right.value()))
-        db.set_setting("saber_mask_dilate_size", str(self.spin_mask_dilate.value()))
-        db.set_setting("saber_mask_box_expand_ratio", str(self.spin_box_expand.value()))
-        
-        self.accept()
 
 class DetailDialog(QDialog):
     def __init__(self, manga_id, parent=None):
         super().__init__(parent)
         self.manga_id = manga_id
         self._core_task_token = None
+        self._cover_fetching = False
         self.manga_info = db.get_manga_detail(manga_id)
         self.setWindowTitle(f"详情: {self.manga_info['title_romaji']}")
         self.resize(900, 650)
         self.init_ui()
-        self.load_chapters()
+        # 章节列表的磁盘扫描（几百章）放到窗口画出来之后再做，点击漫画时不再先卡一下
+        self.list_widget.addItem("正在加载章节列表...")
+        QTimer.singleShot(0, self.load_chapters)
+        # 本地（数据库记录 + 漫画目录）都没有封面时，等界面显示出来再去源站补一张
+        QTimer.singleShot(600, lambda: self.fetch_cover_from_source(manual=False))
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -228,12 +75,16 @@ class DetailDialog(QDialog):
         btn_upload = QPushButton("上传封面")
         btn_upload.clicked.connect(self.upload_cover)
         
+        btn_fetch_cover = QPushButton("⬇️ 从源站获取封面")
+        btn_fetch_cover.clicked.connect(lambda: self.fetch_cover_from_source(manual=True))
+        
         btn_save_info = QPushButton("💾 保存修改")
         btn_save_info.setStyleSheet("background: #E8F5E9; font-weight: bold; color: #2E7D32;")
         btn_save_info.clicked.connect(self.save_manga_info)
         
         btn_hbox = QHBoxLayout()
         btn_hbox.addWidget(btn_upload)
+        btn_hbox.addWidget(btn_fetch_cover)
         btn_hbox.addWidget(btn_save_info)
         
         # 【修改】严格按照 中文 > 日文 > 罗马音 的顺序添加行
@@ -360,13 +211,13 @@ class DetailDialog(QDialog):
         layout.addWidget(list_group, 1)
         layout.addWidget(self.log_output)
 
-        # 在 init_ui 底部新增后台定时器，检测服务状态
-        self.server_check_timer = QTimer(self)
-        self.server_check_timer.timeout.connect(self.check_server_status)
-        self.server_check_timer.start(2000)
+        # 翻译链路是本地模块，始终可用；不再起定时器反复探测
+        self.update_server_status_ui(True)
 
     def update_cover_display(self):
-        path = self.manga_info['cover_path']
+        """显示封面：优先数据库记录，其次漫画目录里的封面文件，最后白占位。"""
+        self.manga_info = db.get_manga_detail(self.manga_id)
+        path = resolve_cover_path(self.manga_id, self.manga_info)
         if path and os.path.exists(path):
             pixmap = QPixmap(path).scaled(150, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.lbl_cover.setPixmap(pixmap)
@@ -374,6 +225,52 @@ class DetailDialog(QDialog):
             temp_path = os.path.join(os.getcwd(), "temp_cover.png")
             generate_white_cover(temp_path)
             self.lbl_cover.setPixmap(QPixmap(temp_path))
+
+    def fetch_cover_from_source(self, manual=False):
+        """本目录里没有封面时，去源站抓一张（后台线程，不卡界面）。"""
+        if getattr(self, '_cover_fetching', False):
+            return
+        local = resolve_cover_path(self.manga_id, self.manga_info)
+        if local:
+            self.update_cover_display()
+            if manual:
+                self.log(f"本地已有封面：{os.path.basename(local)}")
+            return
+        url = self.manga_info['source_url']
+        if not url:
+            if manual:
+                self.log("该漫画没有源站链接，无法获取封面")
+            return
+        from core.utils import guess_source_from_url, manga_folder_path
+        source = guess_source_from_url(url)
+        if not source:
+            if manual:
+                self.log("无法识别源站类型，无法获取封面")
+            return
+        folder_path = manga_folder_path(self.manga_info)
+        os.makedirs(folder_path, exist_ok=True)
+        latest_chapter_url = db.latest_chapter_url(self.manga_id)
+        self._cover_fetching = True
+        self.log("正在从源站获取封面..." if manual else "本地没有封面，正在后台获取...")
+        self._cover_worker = WorkerThread("download_cover", {
+            "source": source,
+            "url": url,
+            "save_dir": folder_path,
+            "manga_id": self.manga_id,
+            "chapter_url": latest_chapter_url,
+        }, key=f"dialog:{self.manga_id}:cover")
+        self._cover_worker.finished_signal.connect(self._on_cover_fetch_done)
+        self._cover_worker.start()
+
+    def _on_cover_fetch_done(self, data):
+        self._cover_fetching = False
+        if data and data.get("type") == "cover_downloaded":
+            self.update_cover_display()
+            self.log("封面已更新")
+            if self.parent() and hasattr(self.parent(), 'refresh_grid'):
+                self.parent().refresh_grid()
+        else:
+            self.log("未能获取到封面")
 
     def upload_cover(self):
         f, _ = QFileDialog.getOpenFileName(self, "选择封面", filter="Images (*.png *.jpg *.jpeg)")
@@ -555,6 +452,10 @@ class DetailDialog(QDialog):
         
         # 文件夹重命名支持
         if new_zh and new_zh != self.manga_info['title_zh']:
+            busy = resource_locks.conflict_for(download_lock_keys(self.manga_id) + translate_lock_keys(self.manga_id))
+            if busy:
+                self.log(f"任务正在使用漫画目录，暂时不能重命名：{busy}")
+                return
             new_folder = clean_filename(new_zh)
             base_dir = db.get_setting("base_dir")
             old_path = os.path.join(base_dir, old_folder)
@@ -576,15 +477,8 @@ class DetailDialog(QDialog):
                             db.update_manga_cover(self.manga_id, new_cover_path)
                             self.log(f"封面路径已自动修正")
                         else:
-                            # 如果路径替换失败，尝试在目录下搜寻图片
-                            import glob
-                            valid_exts = ('*.jpg', '*.jpeg', '*.png', '*.webp')
-                            found = None
-                            for ext in valid_exts:
-                                matches = glob.glob(os.path.join(new_path, ext))
-                                if matches:
-                                    found = matches[0]
-                                    break
+                            # 如果路径替换失败，就在新目录里重新找一次封面文件
+                            found = find_local_cover(new_path)
                             if found:
                                 data['cover'] = found
                                 db.update_manga_cover(self.manga_id, found)
@@ -606,77 +500,51 @@ class DetailDialog(QDialog):
         self.log(f"追更状态已更新: {'是' if state else '否'}")
 
     def load_chapters(self):
-        self.list_widget.clear()
-        chapters = db.get_chapters(self.manga_id)
-        
-        base_dir = db.get_setting("base_dir")
-        folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
-        full_path = os.path.join(base_dir, folder)
-        
-        for cap in chapters:
-            # [Fix] 解包 10 个字段，匹配 db.get_chapters 返回的列数
-            # 字段顺序: id, chapter_str, title_original, url, is_downloaded, local_path, source_site, is_translated, read_status, chapter_num
-            cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num = cap
+        # 列表内容量大（几百章）时，先把界面上的旧内容清掉并只做一次批量写库：
+        # 以前是「每章一条 UPDATE + 一次 commit」，几百章就是几百次落盘，打开详情页会卡。
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            self.list_widget.clear()
+            chapters = db.get_chapters(self.manga_id)
             
-            safe_title = clean_filename(orig_title)
-            level_1_dir = os.path.join(full_path, safe_title)
-            trans_dir = os.path.join(level_1_dir, f"Trans_{safe_title}")
-            
-            actual_images = 0
-            trans_images = 0
-            valid_exts = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff')
-            
-            if not os.path.exists(level_1_dir):
-                is_dl = 0
-                is_trans = 0
-                db.conn.cursor().execute("UPDATE chapters SET is_downloaded=0, is_translated=0, local_path=NULL WHERE id=?", (cap_id,))
-            else:
-                for root, dirs, files in os.walk(level_1_dir):
-                    if root == trans_dir: continue
-                    actual_images += len([f for f in files if f.lower().endswith(valid_exts)])
-                    
-                if os.path.exists(trans_dir):
-                    trans_images = len([f for f in os.listdir(trans_dir) if f.lower().endswith(valid_exts)])
+            context = self._task_context()
+            for cap in chapters:
+                cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num = cap
+                task = to_chapter_task(cap, TaskKind.TRANSLATE, context)
+                actual_images, trans_images = task.raw_images, task.trans_images
+                is_dl = int(actual_images > 0 and not task.is_partial())
+                is_trans = int(task.really_translated())
+                local_path = task.chapter_dir or local_path
 
-                if actual_images == 0:
-                    is_dl = 0
-                    is_trans = 0
-                else:
-                    is_dl = 1
-                    if trans_images > 0 and trans_images >= actual_images:
-                        is_trans = 1
-                    else:
-                        is_trans = 0
+                dl_icon = "✅" if is_dl else "⬜"
+                tr_icon = "✅" if is_trans else "⬜"
+                status_text = f"[下:{dl_icon}|翻:{tr_icon}]"
                 
-                db.conn.cursor().execute("UPDATE chapters SET is_downloaded=?, is_translated=? WHERE id=?", (is_dl, is_trans, cap_id))
-            db.conn.commit()
-
-            dl_icon = "✅" if is_dl else "⬜"
-            tr_icon = "✅" if is_trans else "⬜"
-            status_text = f"[下:{dl_icon}|翻:{tr_icon}]"
+                progress_text = ""
+                if is_dl and not is_trans and trans_images > 0 and actual_images > 0:
+                    progress_text = f" ({trans_images}/{actual_images})"
+                
+                # 阅读状态标色逻辑
+                status_val = int(read_status) if read_status else 0
+                read_mark = ""
+                if status_val == 1:
+                    read_mark = " 🔵[阅读中]"
+                elif status_val == 2:
+                    read_mark = " 🟢[已读]"
+                
+                source_tag = "" if source_site == "local" else (f"[{source_site}]" if source_site else "")
+                text = f"{status_text} {ch_str} - {orig_title} {source_tag}{progress_text}{read_mark}"
+                
+                item = QListWidgetItem(text)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Unchecked) 
+                # 存入 item 的 UserRole 数据同样是 10 元组，保持一致性
+                new_cap = (cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num)
+                item.setData(Qt.UserRole, new_cap)
+                self.list_widget.addItem(item)
             
-            progress_text = ""
-            if is_dl and not is_trans and trans_images > 0 and actual_images > 0:
-                progress_text = f" ({trans_images}/{actual_images})"
-            
-            # 阅读状态标色逻辑
-            status_val = int(read_status) if read_status else 0
-            read_mark = ""
-            if status_val == 1:
-                read_mark = " 🔵[阅读中]"
-            elif status_val == 2:
-                read_mark = " 🟢[已读]"
-            
-            source_tag = "" if source_site == "local" else (f"[{source_site}]" if source_site else "")
-            text = f"{status_text} {ch_str} - {orig_title} {source_tag}{progress_text}{read_mark}"
-            
-            item = QListWidgetItem(text)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Unchecked) 
-            # [Fix] 存入 item 的 UserRole 数据也需要更新为 10 元组，保持一致性
-            new_cap = (cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num)
-            item.setData(Qt.UserRole, new_cap)
-            self.list_widget.addItem(item)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
 
     def log(self, msg):
         timestamp = time.strftime("%H:%M:%S")
@@ -692,16 +560,23 @@ class DetailDialog(QDialog):
         self._core_task_token = token
         return token
 
+    def _release_core_task(self):
+        """释放本对话框持有的核心任务令牌（可重复调用）。"""
+        core_task_guard.release(getattr(self, "_core_task_token", None))
+        self._core_task_token = None
+
     def refresh_chapters(self):
         url = self.manga_info['source_url']
         if not url:
             self.log("错误：该漫画没有关联源 URL。")
             return
         
-        # 简单推断源，实际应存储 source_site 在 manga 表
-        source = "rawkuma" 
-        if "nicomanga" in url: source = "nicomanga"
-        elif "klmanga" in url: source = "klmanga"
+        # 来源识别统一走注册表（core/sources/registry.py），不再各处硬编码
+        from core.sources import registry
+        adapter, source = registry.resolve_url(url)
+        if adapter is None:
+            self.log(f"无法识别来源: {url[:60]}")
+            return
         
         title_zh = ""
         title_jp = ""
@@ -720,11 +595,13 @@ class DetailDialog(QDialog):
             pass
         title = title_zh or title_jp or title_romaji or ""
         self.log(f"正在检查: {title} ({source})")
-        if source == "nicomanga":
+        # 需要 URL 规范化的源站由能力声明决定，不在 UI 里写死站点名
+        from core.sources import registry as source_registry
+        adapter = source_registry.get(source)
+        if adapter is not None and adapter.capabilities.canonical_url:
             try:
-                from core.scrapers_registry import SCRAPERS
-                scraper = SCRAPERS.get("nicomanga")
-                if scraper and hasattr(scraper, "canonical_manga_url"):
+                scraper = adapter.scraper
+                if hasattr(scraper, "canonical_manga_url"):
                     canonical_url = scraper.canonical_manga_url(url, fallback_title=title)
                     if canonical_url and canonical_url != url:
                         db.update_manga_source_url(self.manga_id, canonical_url)
@@ -732,10 +609,15 @@ class DetailDialog(QDialog):
                         self.manga_info["source_url"] = canonical_url
             except Exception:
                 pass
-        self.workthread = WorkerThread("get_chapters", {"url": url, "source": source, "title": title})
+        token = self._try_acquire_core_task("更新章节")
+        if token is None:
+            return
+        self.workthread = WorkerThread("get_chapters", {"url": url, "source": source, "title": title},
+                                       key=f"dialog:{self.manga_id}:chapters")
         self.workthread.finished_signal.connect(self.on_refresh_done)
         self.workthread.error_signal.connect(lambda e: self.log(f"错误：{e}"))
         self.workthread.progress_signal.connect(lambda msg: self.log(msg))
+        self.workthread.finished.connect(self._release_core_task)
         self.workthread.start()
 
     def on_refresh_done(self, result):
@@ -759,22 +641,9 @@ class DetailDialog(QDialog):
             self.load_chapters()
 
     def run_translator(self):
-        """点击 🤖 启动机翻：从上到下按顺序翻译，直到遇到翻译过的章节停止"""
-        tasks =[]
-        # 按列表顺序（从上到下即从新到旧）遍历
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            cap = item.data(Qt.UserRole)
-            is_dl = cap[4]
-            is_trans = cap[7]
-            
-            if is_trans == 1:
-                break # 遇到翻译过的，立即停止向下收集
-                
-            # 只有已下载且未翻译的加入任务队列
-            if is_dl == 1:
-                tasks.append(cap)
-                
+        """从最新一话已完成翻译之后，按话数顺序启动机翻。"""
+        tasks = build_tasks(db.get_chapter_models(self.manga_id), TaskKind.TRANSLATE,
+                            Scope.CATCHUP, context=self._task_context())
         self.execute_translation(tasks)
 
     def eventFilter(self, source, event):
@@ -822,77 +691,22 @@ class DetailDialog(QDialog):
 
     def translate_selected(self):
         """仅翻译打勾或框选的项目"""
-        # 合并 CheckBox 选中的和 HighLight 选中的
-        selected_items = self.list_widget.selectedItems()
-        checked_items = []
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            if item.checkState() == Qt.Checked:
-                checked_items.append(item)
-        
-        # 去重合并 (QListWidgetItem 不可哈希，改用 id 去重)
-        seen = set()
-        all_targets = []
-        for item in selected_items + checked_items:
-            if id(item) not in seen:
-                all_targets.append(item)
-                seen.add(id(item))
-
-        tasks = []
-        for item in all_targets:
-            cap = item.data(Qt.UserRole)
-            # 必须是已下载才能翻译
-            if cap[4] == 1:
-                tasks.append(cap)
+        tasks = build_tasks([db.get_chapter_by_id(item.data(Qt.UserRole)[0])
+                             for item in self._selected_items()
+                             if item.data(Qt.UserRole) is not None],
+                            TaskKind.TRANSLATE, Scope.SELECTED,
+                            criteria=FilterCriteria(only_downloaded=True, only_untranslated=True),
+                            context=self._task_context())
+        skipped_translated = sum(1 for item in self._selected_items()
+                                 if item.data(Qt.UserRole) is not None
+                                 and item.data(Qt.UserRole)[4] == 1
+                                 and item.data(Qt.UserRole)[7] == 1)
+        if skipped_translated:
+            self.log(f"已跳过 {skipped_translated} 章已翻译的章节")
         self.execute_translation(tasks)
 
-    def execute_translation(self, tasks):
-        if not tasks:
-            self.log("没有找到已下载且待翻译的章节。")
-            return
-            
-        # Req1: 每次启动机翻先进行程序的启动
-        exe = db.get_setting("translator_path")
-        if exe and os.path.exists(exe):
-            self.log("正在启动服务端引擎...")
-            try:
-                # 不阻塞启动外部程序
-                subprocess.Popen(f'"{exe}"', shell=True)
-                time.sleep(3) # 稍微等待服务器端口绑定
-            except Exception as e:
-                self.log(f"服务端启动失败: {e}")
-        else:
-            self.log("未配置机翻程序路径或路径无效，尝试直接请求本地接口...")
-
-        base_dir = db.get_setting("base_dir")
-        folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
-        full_path = os.path.join(base_dir, folder)
-        
-        # 组装传给后台的精简任务数据
-        worker_tasks =[]
-        for cap in tasks:
-            # 确保传递安全清洗后的标题
-            safe_title = clean_filename(cap[2])
-            worker_tasks.append({"cap_id": cap[0], "base_dir": full_path, "ch_title": safe_title})
-            
-        self.log(f"开始翻译任务，共计 {len(worker_tasks)} 个章节。")
-        self.btn_cancel.setEnabled(True)
-        
-        # 启动后台翻译线程
-        self.trans_thread = TranslationWorker(worker_tasks)
-        self.trans_thread.log_signal.connect(self.log) # Req5: 输出到下方信息栏
-        self.trans_thread.chapter_finished.connect(self.on_chapter_translated)
-        self.trans_thread.finished_all.connect(self.on_translation_done)
-        self.trans_thread.start()
-
     def on_chapter_translated(self, cap_id):
-        # 某个章节完成，更新数据库并刷新列表UI
-        db.mark_chapter_translated(cap_id)
         self.load_chapters()
-
-    def on_translation_done(self):
-        self.btn_cancel.setEnabled(False)
-        self.log("所有翻译任务已结束。")
 
     def open_folder(self):
         base_dir = db.get_setting("base_dir")
@@ -1007,6 +821,10 @@ class DetailDialog(QDialog):
         dlg.exec()
 
     def delete_manga_confirm(self):
+        busy = resource_locks.conflict_for(download_lock_keys(self.manga_id) + translate_lock_keys(self.manga_id))
+        if busy:
+            self.log(f"任务正在使用漫画目录，暂时不能删除：{busy}")
+            return
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("确认")
         msg_box.setText("确定要删除该漫画的记录吗？")
@@ -1018,17 +836,76 @@ class DetailDialog(QDialog):
             if cb.isChecked():
                 base_dir = db.get_setting("base_dir")
                 folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
-                path = os.path.join(base_dir, folder)
-                if os.path.exists(path):
-                    import shutil
-                    try:
+                try:
+                    if not base_dir or not folder:
+                        raise ValueError("漫画目录未配置")
+                    library = Path(base_dir).resolve()
+                    candidate = library / folder
+                    path = candidate.resolve()
+                    if path.parent != library or candidate.is_symlink() or path != candidate.absolute():
+                        raise ValueError("漫画目录须为漫画库下的直接子目录")
+                    if path.is_dir():
                         shutil.rmtree(path)
-                    except Exception as e:
-                        self.log(f"删除文件失败: {e}")
+                    elif path.exists():
+                        raise ValueError("漫画目录指向文件")
+                except (OSError, ValueError) as error:
+                    self.log(f"删除文件失败：{error}")
+                    return
             
             db.delete_manga(self.manga_id)
             self.accept()
             if self.parent(): self.parent().refresh_grid()
+
+    def _manga_label(self):
+        info = self.manga_info
+        try:
+            return info['title_zh'] or info['title_jp'] or info['title_romaji'] or f"#{self.manga_id}"
+        except Exception:      # noqa: BLE001
+            return f"#{self.manga_id}"
+
+    def _release_download_lock(self):
+        keys = getattr(self, "_download_lock_keys", None)
+        if keys:
+            resource_locks.release(keys)
+            self._download_lock_keys = None
+
+    def _release_translate_lock(self):
+        keys = getattr(self, "_translate_lock_keys", None)
+        if keys:
+            resource_locks.release(keys)
+            self._translate_lock_keys = None
+
+    def _release_job_locks(self):
+        """释放本对话框占用的下载/翻译资源锁（关窗/停止时用）。"""
+        self._release_download_lock()
+        self._release_translate_lock()
+
+    def _acquire_job_locks(self, kind, token):
+        """占用资源；失败时回滚核心任务令牌并给出明确提示。
+
+        kind: "download" | "translate"
+        """
+        keys = download_lock_keys(self.manga_id) if kind == "download" else translate_lock_keys(self.manga_id)
+        action = tr("action.download") if kind == "download" else tr("action.translate")
+        conflict = resource_locks.conflict_for(keys)
+        if conflict:
+            core_task_guard.release(token)
+            self._core_task_token = None
+            self.log(f"拦截：{conflict}")
+            QMessageBox.information(self, "提示", tr("task.conflict", action=action, scope=conflict))
+            return None
+        owner = f"{self._manga_label()} 卡片页{action}"
+        if not resource_locks.acquire(keys, owner):
+            core_task_guard.release(token)
+            self._core_task_token = None
+            self.log(f"拦截：{tr('task.target_busy')}")
+            QMessageBox.information(self, "提示", tr("task.target_busy"))
+            return None
+        if kind == "download":
+            self._download_lock_keys = keys
+        else:
+            self._translate_lock_keys = keys
+        return keys
 
     def execute_download(self, tasks):
         if not tasks:
@@ -1038,18 +915,21 @@ class DetailDialog(QDialog):
         token = self._try_acquire_core_task("批量下载")
         if token is None:
             return
+        if self._acquire_job_locks("download", token) is None:
+            return
         
         base_dir = db.get_setting("base_dir")
         folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
         full_path = os.path.join(base_dir, folder)
         
         # 1. 创建线程
-        self.workthread = WorkerThread("download", {"chapters": tasks, "base_dir": full_path})
-        # 2. 连接信号
+        self.workthread = WorkerThread("download", {"chapters": tasks, "base_dir": full_path},
+                                       key=f"dialog:{self.manga_id}:download")        # 2. 连接信号
         self.workthread.finished_signal.connect(self.on_download_event)
         self.workthread.error_signal.connect(lambda e: self.log(e))
         self.workthread.progress_signal.connect(self.log)
-        self.workthread.finished.connect(lambda token=token: core_task_guard.release(token))
+        self.workthread.finished.connect(self._release_core_task)
+        self.workthread.finished.connect(self._release_download_lock)
         
         # 3. [新增] 启动前启用取消按钮
         self.btn_cancel.setEnabled(True) 
@@ -1064,96 +944,139 @@ class DetailDialog(QDialog):
         elif data.get("type") == "done":
             # [新增] 完成后禁用取消按钮
             self.btn_cancel.setEnabled(False) 
-            self.log("所有任务完成。")
+            self.log(data.get("summary", "下载任务已结束。"))
             self.load_chapters()
-            core_task_guard.release(getattr(self, "_core_task_token", None))
-            self._core_task_token = None
 
     def download_selected(self):
-        """下载打勾或框选的项目"""
-        # 合并 CheckBox 选中的和 HighLight 选中的
-        selected_items = self.list_widget.selectedItems()
-        checked_items = []
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            if item.checkState() == Qt.Checked:
-                checked_items.append(item)
-        
-        # 去重合并 (QListWidgetItem 不可哈希，改用 id 去重)
-        seen = set()
-        all_targets = []
-        for item in selected_items + checked_items:
-            if id(item) not in seen:
-                all_targets.append(item)
-                seen.add(id(item))
-        
-        tasks = []
-        for item in all_targets:
-            cap = item.data(Qt.UserRole)
-            # cap[4] 是 is_dl
-            if cap[4] == 0:
-                tasks.append(cap)
+        """下载打勾或框选的项目：**不动水位线**——选了什么就下什么（含已下载的，用来补全缺图）"""
+        tasks, skipped_no_url, _skipped_old = self._collect_tasks(
+            TaskKind.DOWNLOAD, Scope.SELECTED, use_watermark=False)
+        if skipped_no_url:
+            self.log(f"已跳过 {skipped_no_url} 个本地章节（无在线链接）")
+        already_done = sum(1 for task in tasks if task.is_downloaded)
+        if already_done:
+            self.log(f"选中的章节中有 {already_done} 章标记为已下载，将重新核对并补全缺失图片")
         self.execute_download(tasks)
 
+    def _selected_items(self):
+        """合并 CheckBox 选中的和 HighLight 选中的（QListWidgetItem 不可哈希，用 id 去重）。"""
+        selected_items = self.list_widget.selectedItems()
+        checked_items = [self.list_widget.item(i) for i in range(self.list_widget.count())
+                         if self.list_widget.item(i).checkState() == Qt.Checked]
+        seen = set()
+        items = []
+        for item in selected_items + checked_items:
+            if id(item) not in seen:
+                items.append(item)
+                seen.add(id(item))
+        return items
+
+    def _task_context(self):
+        """构建任务用的上下文：保存目录 + 漫画标题 + 术语表。"""
+        base_dir = db.get_setting("base_dir")
+        folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
+        glossary = ""
+        try:
+            if 'glossary' in self.manga_info.keys():
+                glossary = self.manga_info['glossary'] or ""
+        except Exception:      # noqa: BLE001
+            glossary = ""
+        return TaskContext(base_dir=os.path.join(base_dir, folder),
+                           manga_title=(self.manga_info['title_zh'] or self.manga_info['title_jp']
+                                        or self.manga_info['title_romaji'] or ""),
+                           manga_id=self.manga_id, glossary=glossary)
+
+    def _all_chapters(self):
+        """列表里的全部章节（从上到下 = 从新到旧），用来算追更水位线。"""
+        return [self.list_widget.item(i).data(Qt.UserRole)
+                for i in range(self.list_widget.count())]
+
+    def _collect_tasks(self, kind, scope, items=None, criteria=None, use_watermark=True):
+        """界面里的"要下哪些"统一走 app.services.tasks.build_tasks。
+
+        默认按**追更水位线**过滤：从上往下遇到的最新一个"已下载"章节就是水位线，
+        水位线本身和更早的章节都不再下载（旧的中间缺口不补）。
+        `use_watermark=False` 用于"下载选中"——用户明确勾了哪几章就下哪几章。
+
+        返回 (tasks, 被跳过的无链接章节数, 被水位线挡下的章节数)。
+        """
+        source = items if items is not None else [item.data(Qt.UserRole)
+                                                 for item in self._selected_items()]
+        chapters = [chapter for chapter in source if chapter is not None]
+        context = self._task_context()
+        stored = {chapter.id: chapter for chapter in db.get_chapter_models(self.manga_id)}
+        models = [stored[chapter[0]] for chapter in chapters if chapter[0] in stored]
+        watermark = None
+        if kind is TaskKind.DOWNLOAD and use_watermark:
+            # 水位线：库里的"已下载" + 漫画目录里真实存在的章节目录（磁盘兜底，
+            # 否则库里没标记的漫画会从第一话重下整本）。
+            watermark = download_watermark(stored.values(), base_dir=context.base_dir,
+                                           manga_title=context.manga_title)
+        tasks = build_tasks(models, kind, scope, criteria=criteria,
+                            context=context, watermark=watermark)
+        skipped_no_url = sum(1 for chapter in chapters
+                             if not str(chapter[3] or "") or str(chapter[6] or "") == "local")
+        skipped_old = 0
+        if watermark is not None:
+            skipped_old = sum(1 for chapter in chapters
+                              if str(chapter[3] or "") and str(chapter[6] or "") != "local"
+                              and float(chapter[9] or 0) <= float(watermark))
+        return tasks, skipped_no_url, skipped_old
+
     def download_pending(self):
-        tasks = []
-        # list_widget 是倒序排列 (DESC)，即最新的在最上面
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            cap = item.data(Qt.UserRole)
-            
-            # cap[4] 是 is_dl (1=已下载, 0=未下载)
-            if cap[4] == 1:
-                # 遇到最新一个已下载的章节，停止往回查找
-                # 这意味着只下载最新的连续未下载章节（追更逻辑）
-                break
-                
-            tasks.append(cap)
-            
-        # 将任务列表反转，改为从旧到新下载 (符合阅读顺序)
-        tasks.reverse()
-        
+        tasks, skipped_no_url, skipped_old = self._collect_tasks(
+            TaskKind.DOWNLOAD, Scope.PENDING, items=self._all_chapters())
+        if skipped_no_url:
+            self.log(f"已跳过 {skipped_no_url} 个本地章节（无在线链接）")
+        if skipped_old:
+            self.log(f"已跳过 {skipped_old} 章（在最新已下载章节及其之前，不再回补旧缺口）")
+        if tasks:
+            self.log(f"共 {len(tasks)} 章未下载，按从旧到新顺序开始下载（中途可点“取消下载”停止）")
+        elif not skipped_old:
+            self.log("没有需要下载的章节。")
         self.execute_download(tasks)
 
     def cancel_download(self):
-        if hasattr(self, 'workthread') and self.workthread.isRunning():
+        """发出取消请求，线程退出时释放资源。"""
+        if is_alive(getattr(self, "workthread", None)):
             self.workthread.cancel()
-            self.log("下载任务已提交取消请求，将在当前图片完成后停止")
-        if hasattr(self, 'trans_thread') and self.trans_thread.isRunning():
-            self.trans_thread.cancel()
-            self.log("翻译任务已提交取消请求")
+            self.log("正在停止下载任务…")
+        if is_alive(getattr(self, "trans_thread", None)):
+            self.cancel_translation()
         self.btn_cancel.setEnabled(False)
 
+    def reject(self):
+        # Esc 和拒绝按钮也应等待后台退出，保留 finished 回调和任务锁。
+        prefix = f"dialog:{self.manga_id}:"
+        if any(key.startswith(prefix) for key in task_center.running_keys()):
+            self.close()
+            return
+        super().reject()
+
     def closeEvent(self, event):
-        if hasattr(self, 'server_check_timer'):
-            self.server_check_timer.stop()
-            
-        dl_running = hasattr(self, 'workthread') and self.workthread.isRunning() and self.workthread.task_type == "download"
-        trans_running = hasattr(self, 'trans_thread') and self.trans_thread.isRunning()
-        
-        if dl_running or trans_running:
-            reply = QMessageBox.question(self, '确认退出', '任务正在进行中（下载或翻译），是否确认中止任务并退出？',
-                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if reply == QMessageBox.Yes:
-                # 退出前断开信号，防止后台线程继续向已销毁的窗口发送数据导致崩溃
-                if dl_running:
-                    try:
-                        self.workthread.progress_signal.disconnect()
-                        self.workthread.finished_signal.disconnect()
-                    except: pass
-                    self.workthread.cancel()
-                if trans_running:
-                    try:
-                        self.trans_thread.log_signal.disconnect()
-                        self.trans_thread.chapter_finished.disconnect()
-                        self.trans_thread.finished_all.disconnect()
-                    except: pass
-                    self.trans_thread.cancel()
-                super().closeEvent(event)
-            else:
-                event.ignore()
-        else:
-            super().closeEvent(event)
+        prefix = f"dialog:{self.manga_id}:"
+        running = [key for key in task_center.running_keys() if key.startswith(prefix)]
+        if running:
+            kinds = [tr(f"action.{kind}") for kind in ("download", "translate", "chapters")
+                     if any(key.endswith(f":{kind}") for key in running)]
+            what = "/".join(kinds) or "任务"
+            if not getattr(self, "_waiting_to_close", False):
+                reply = QMessageBox.question(
+                    self, "确认退出", tr("dialog.close_running", title=self._manga_label(), what=what),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if reply != QMessageBox.Yes:
+                    event.ignore()
+                    return
+                self.log(tr("dialog.closing", what=what))
+                self._waiting_to_close = True
+                task_center.cancel_matching(prefix)
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
+        self._waiting_to_close = False
+        self._release_job_locks()
+        self._release_core_task()
+        super().closeEvent(event)
 
     def start_translator_server(self):
         exe = db.get_setting("translator_path")
@@ -1164,12 +1087,8 @@ class DetailDialog(QDialog):
             self.log("未配置机翻程序路径或路径无效")
 
     def check_server_status(self):
-        if hasattr(self, 'server_checker') and self.server_checker.isRunning():
-            return
-            
-        self.server_checker = ServerCheckWorker()
-        self.server_checker.status_signal.connect(self.update_server_status_ui)
-        self.server_checker.start()
+        # 翻译走本地链路，永远可用：不再每 2 秒新建一个探测线程
+        self.update_server_status_ui(True)
 
     def update_server_status_ui(self, is_alive):
         self.btn_trans.setEnabled(is_alive)
@@ -1184,6 +1103,8 @@ class DetailDialog(QDialog):
         token = self._try_acquire_core_task("漫画页面翻译")
         if token is None:
             return
+        if self._acquire_job_locks("translate", token) is None:
+            return
 
         base_dir = db.get_setting("base_dir")
         folder = self.manga_info['folder_name'] or self.manga_info['title_romaji']
@@ -1194,225 +1115,28 @@ class DetailDialog(QDialog):
         if 'glossary' in self.manga_info.keys():
             glossary = self.manga_info['glossary'] or ""
         
-        worker_tasks =[]
-        for cap in tasks:
-            safe_title = clean_filename(cap[2])
-            worker_tasks.append({"cap_id": cap[0], "base_dir": full_path, "ch_title": safe_title, "glossary": glossary})
-            
+        worker_tasks = to_translate_payloads(tasks, base_dir=full_path, glossary=glossary)
+
         self.log(f"开始翻译任务，共计 {len(worker_tasks)} 个章节。")
         self.btn_cancel_trans.setEnabled(True)
         
-        self.trans_thread = TranslationWorker(worker_tasks)
+        # 翻译链路在这里才加载（含 torch / transformers / manga_ocr）
+        from saber_api_client import TranslationWorker
+        self.trans_thread = TranslationWorker(worker_tasks, key=f"dialog:{self.manga_id}:translate")
         self.trans_thread.log_signal.connect(self.log)
         self.trans_thread.chapter_finished.connect(self.on_chapter_translated)
-        self.trans_thread.finished_all.connect(self.on_translation_done)
-        self.trans_thread.finished.connect(lambda token=token: core_task_guard.release(token))
+        self.trans_thread.finished.connect(self.on_translation_done)
+        self.trans_thread.finished.connect(self._release_translate_lock)
+        self.trans_thread.finished.connect(self._release_core_task)
         self.trans_thread.start()
 
     def on_translation_done(self):
         self.btn_cancel_trans.setEnabled(False)
         self.log("所有翻译任务已结束。")
         self.load_chapters()
-        core_task_guard.release(getattr(self, "_core_task_token", None))
-        self._core_task_token = None
 
     def cancel_translation(self):
-        if hasattr(self, 'trans_thread') and self.trans_thread.isRunning():
+        if is_alive(getattr(self, 'trans_thread', None)):
             self.trans_thread.cancel()
-            self.log("正在停止翻译任务，请稍候...")
+            self.log("正在停止翻译任务，将在当前这一页翻完后停止...")
         self.btn_cancel_trans.setEnabled(False)
-
-class AddMangaDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("新建漫画")
-        self.setModal(True)
-        self.resize(700, 500)
-        self.results_data = [] # 存储所有源的搜索结果
-        self.search_threads = [] # 存储当前的搜索线程列表
-        self.init_ui()
-
-    def init_ui(self):
-        layout = QVBoxLayout(self)
-        
-        # 【修改】移除源站选择下拉框，只保留搜索框
-        input_layout = QHBoxLayout()
-        self.input_keyword = QLineEdit()
-        self.input_keyword.setPlaceholderText("输入日文名或罗马音搜索 (将同时搜索所有源站)...")
-        self.input_keyword.returnPressed.connect(self.do_search) # 支持回车搜索
-        
-        btn_search = QPushButton("🔍 全站搜索")
-        btn_search.setStyleSheet("background: #E3F2FD; font-weight: bold;")
-        btn_search.clicked.connect(self.do_search)
-        
-        input_layout.addWidget(self.input_keyword, 1)
-        input_layout.addWidget(btn_search)
-        
-        self.list_results = QListWidget()
-        self.list_results.itemClicked.connect(self.on_result_click)
-        # 增加提示标签
-        self.lbl_status = QLabel("就绪")
-        self.lbl_status.setStyleSheet("color: #666; font-style: italic;")
-        
-        preview_frame = QFrame()
-        preview_frame.setEnabled(False) # 初始禁用，直到选择结果
-        preview_layout = QFormLayout(preview_frame)
-        self.preview_title = QLabel("-")
-        self.preview_title.setWordWrap(True)
-        self.edit_zh = QLineEdit()
-        self.edit_jp = QLineEdit()
-        self.edit_romaji = QLineEdit()
-        
-        preview_layout.addRow("标题", self.preview_title)
-        preview_layout.addRow("中文名", self.edit_zh)
-        preview_layout.addRow("日文名", self.edit_jp)
-        preview_layout.addRow("罗马音", self.edit_romaji)
-        
-        btn_confirm = QPushButton("确认添加并获取章节")
-        btn_confirm.clicked.connect(self.confirm_add)
-        btn_confirm.setEnabled(False)
-        self.btn_confirm = btn_confirm
-
-        layout.addLayout(input_layout)
-        layout.addWidget(self.lbl_status)
-        layout.addWidget(self.list_results, 1)
-        layout.addWidget(preview_frame)
-        layout.addWidget(btn_confirm)
-
-    def do_search(self):
-        kw = self.input_keyword.text().strip()
-        if not kw: 
-            QMessageBox.warning(self, "提示", "请输入搜索关键词")
-            return
-        
-        # 中止之前未完成的搜索线程
-        for t in getattr(self, 'search_threads',[]):
-            if t.isRunning():
-                t.cancel()
-                t.wait(1000)
-        self.search_threads =[]
-        
-        self.list_results.clear()
-        self.results_data =[]
-        self.preview_title.setText("-")
-        self.btn_confirm.setEnabled(False)
-        self.lbl_status.setText("正在并发搜索并获取章节统计，请稍候...")
-        
-        sources =["klmanga", "nicomanga", "rawkuma"]
-        for source in sources:
-            thread = WorkerThread("search", {"keyword": kw, "source": source})
-            thread.finished_signal.connect(self.on_single_search_done)
-            thread.error_signal.connect(lambda e, s=source: self.log_error(s, e))
-            thread.start()
-            self.search_threads.append(thread)
-
-    def log_error(self, source, error_msg):
-        # 简单的错误记录，不弹窗打断，只在状态栏或日志体现，因为是多线程
-        print(f"[{source}] 搜索错误: {error_msg}")
-
-    def closeEvent(self, event):
-        is_searching = any(t.isRunning() for t in getattr(self, 'search_threads',[]))
-        if is_searching:
-            reply = QMessageBox.question(self, '确认退出', '后台正在进行全网搜索操作，是否中止任务并退出？',
-                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if reply == QMessageBox.Yes:
-                for t in getattr(self, 'search_threads',[]):
-                    if t.isRunning():
-                        try: t.finished_signal.disconnect()
-                        except: pass
-                        t.cancel()
-                super().closeEvent(event)
-            else:
-                event.ignore()
-        else:
-            super().closeEvent(event)
-
-    def on_single_search_done(self, result):
-        if result.get('type') == 'search_item':
-            item = result.get('item')
-            src = result.get('source')
-            item['source_key'] = src
-            self.results_data.append(item)
-            
-            # 显示格式: Title[source]1-56
-            display_text = f"{item['title']}[{src}]{item.get('chapter_range', '')}"
-            self.list_results.addItem(display_text)
-            
-        elif result.get('type') == 'search_done':
-            src = result.get('source')
-            self.lbl_status.setText(f"{src} 节点数据处理完成。")
-
-    def on_result_click(self, item):
-        row = self.list_results.row(item)
-        if 0 <= row < len(self.results_data):
-            data = self.results_data[row]
-            self.show_preview(data)
-
-
-    def show_preview(self, data):
-        """填充预览区域"""
-        self.preview_title.setText(f"{data['title']} ({data['source_key']})")
-        self.edit_romaji.setText(data['title']) # 默认填入
-        self.edit_zh.setText("")
-        self.edit_jp.setText("")
-        
-        # 保存当前选中的 URL 和源到实例变量供 confirm_add 使用
-        self.selected_url = data['url']
-        self.selected_source = data['source_key']
-        self.selected_chapters = data.get('chapters_raw') # 如果上面加载了，可以直接用
-        
-        # 启用确认按钮
-        self.btn_confirm.setEnabled(True)
-        # 启用预览框控件
-        for child in self.findChildren(QWidget):
-            if child.parent() == self.findChild(QFrame): # 粗略判断在 preview_frame 内
-                child.setEnabled(True)
-
-    def confirm_add(self):
-        # 新增：强制中止后台搜索线程，释放资源
-        for t in getattr(self, 'search_threads',[]):
-            if t.isRunning():
-                t.cancel()
-                t.terminate()
-
-        if not hasattr(self, 'selected_url'):
-            return
-            
-        romaji = self.edit_romaji.text() or self.preview_title.text().split(' [')[0]
-        folder_name = clean_filename(romaji)
-        
-        # 1. 先写入 manga 表
-        manga_id = db.add_manga({
-            "zh": self.edit_zh.text(),
-            "jp": self.edit_jp.text(),
-            "romaji": romaji,
-            "cover": "",
-            "folder": folder_name,
-            "url": self.selected_url
-        })
-        
-        self.new_manga_id = manga_id
-        self.new_folder = folder_name
-
-        self.btn_confirm.setEnabled(False)
-        self.lbl_status.setText("正在保存章节数据到数据库...")
-        
-        # 2. 保存章节
-        if hasattr(self, 'selected_chapters') and self.selected_chapters:
-            db.save_chapters(manga_id, self.selected_chapters, self.selected_source)
-            QMessageBox.information(self, "成功", f"漫画已添加！\n来源：{self.selected_source}\n章节数：{len(self.selected_chapters)}")
-            self.accept()
-        else:
-            thread = WorkerThread("get_chapters", {"url": self.selected_url, "source": self.selected_source})
-            thread.finished_signal.connect(lambda r: self.on_final_save_done(manga_id, r))
-            thread.start()
-
-    def on_final_save_done(self, manga_id, result):
-        if result['type'] == 'chapters':
-            db.save_chapters(manga_id, result['data'], result['source'])
-            QMessageBox.information(self, "成功", "漫画已添加！")
-            self.accept()
-        else:
-            QMessageBox.warning(self, "失败", "获取章节失败，添加取消。")
-            # 这里可能需要回滚 manga 记录，简单起见暂不回滚，用户可手动删除
-            self.reject()

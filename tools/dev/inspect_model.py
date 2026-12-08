@@ -3,7 +3,7 @@ import os
 import sys
 
 # Add core path
-sys.path.append(os.path.join(os.getcwd(), 'core'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.saber.lama.model import LamaFourier
 from core.saber.utils import resource_path

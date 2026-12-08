@@ -1,0 +1,270 @@
+"""翻译流水线 Stage 测试：顺序、开关、钩子、失败语义。
+
+不需要 torch/模型/网络：检测器/OCR/翻译/修复/渲染全部用桩替换，
+只验证"流水线本身"（Stage 是否按顺序跑、hook 是否触发、错误是否变成结构化失败）。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from PIL import Image
+
+from core.database import DBHelper, reset_db, set_db
+from core.db import SettingsRepo
+from core.saber import stages_impl
+from core.saber.pipeline import SaberPipeline
+from core.saber.stages import (FunctionStage, Hook, PageContext, PipelineRunner, StagePlan,
+                               TranslatePlan)
+
+CALLS = []
+
+
+class _Block:
+    def __init__(self, xyxy, text=""):
+        self.xyxy = xyxy
+        self.polygon = [(xyxy[0], xyxy[1]), (xyxy[2], xyxy[1]), (xyxy[2], xyxy[3]), (xyxy[0], xyxy[3])]
+        self.original_text = text
+        self.text = text
+        self.translated_text = ""
+        self.translation_successful = False
+        self.text_direction = "vertical"
+
+
+class _DetResult:
+    def __init__(self, blocks, mask=None):
+        self.blocks = blocks
+        self.mask = mask
+
+
+class _StubDetector:
+    def __init__(self, blocks):
+        self._blocks = blocks
+
+    def detect(self, image):
+        CALLS.append("detect")
+        return _DetResult(self._blocks, mask="MASK")
+
+
+class _StubOcr:
+    def __init__(self, text="こんにちは"):
+        self.text = text
+
+    def recognize(self, crop):
+        CALLS.append("ocr")
+        return self.text
+
+
+def _stub_pipeline(blocks):
+    """不加载任何模型地造一个 SaberPipeline（绕过 __init__ 里的模型加载）。"""
+    pipeline = SaberPipeline.__new__(SaberPipeline)
+    pipeline.detector = _StubDetector(blocks)
+    pipeline.ocr = _StubOcr()
+    pipeline.runner = PipelineRunner(stages_impl.default_stages(pipeline.detector, pipeline.ocr))
+    return pipeline
+
+
+def _patch_heavy(translate_result=None, failed_bubbles=0):
+    """替换翻译/修复/渲染三个重环节，并记录调用顺序。"""
+    original = (stages_impl.translate_batch_text, stages_impl.inpaint_bubbles,
+                stages_impl.render_bubbles_unified)
+
+    def fake_translate(texts, **kwargs):
+        CALLS.append("translate")
+        if isinstance(translate_result, Exception):
+            raise translate_result
+        if translate_result is not None:
+            return list(translate_result)
+        return [f"译文{i}" for i in range(len(texts))]
+
+    def fake_inpaint(image, coords, **kwargs):
+        CALLS.append("inpaint")
+        return "INPAINTED", "CLEAN_BG"
+
+    def fake_render(image, blocks):
+        CALLS.append("render")
+        return Image.new("RGB", (10, 10), (0, 0, 0))
+
+    stages_impl.translate_batch_text = fake_translate
+    stages_impl.inpaint_bubbles = fake_inpaint
+    stages_impl.render_bubbles_unified = fake_render
+    return original
+
+
+def _restore(original):
+    (stages_impl.translate_batch_text, stages_impl.inpaint_bubbles,
+     stages_impl.render_bubbles_unified) = original
+
+
+def test_default_stage_order_and_names():
+    pipeline = _stub_pipeline([])
+    assert pipeline.stage_names() == ["detect", "ocr", "translate", "mask", "render"]
+
+
+def test_runner_respects_enabled_gates():
+    plan = StagePlan(enabled=("detect", "render"))
+    runner = PipelineRunner([
+        FunctionStage("detect", lambda ctx, plan: ctx.cache.setdefault("seen", []).append("detect")),
+        FunctionStage("ocr", lambda ctx, plan: ctx.cache.setdefault("seen", []).append("ocr")),
+        FunctionStage("render", lambda ctx, plan: ctx.cache.setdefault("seen", []).append("render")),
+    ])
+    ctx = runner.run_page(PageContext(), plan)
+    assert ctx.cache["seen"] == ["detect", "render"], "没启用的 stage 不该跑"
+    assert ctx.stats["stages"] == ["detect", "ocr", "render"]
+
+
+def test_runner_fires_hooks_and_survives_broken_hook():
+    events = []
+    plan = StagePlan()
+
+    def recorder(event, ctx, plan):
+        events.append(event)
+
+    def boom(event, ctx, plan):
+        raise RuntimeError("钩子坏了")
+
+    runner = PipelineRunner([FunctionStage("detect", lambda ctx, plan: ctx,
+                                           hook_before="before_detect"),
+                             FunctionStage("translate", lambda ctx, plan: ctx,
+                                           hook_after="after_translate")],
+                            hooks=[Hook("before_detect", recorder), Hook("after_translate", recorder),
+                                   Hook("after_translate", boom)])
+    ctx = runner.run_page(PageContext(), plan)
+    assert ctx.ok, "钩子抛异常不该让整页失败"
+    assert events == ["before_detect", "after_translate"]
+
+
+def test_stage_failure_becomes_structured_error():
+    def explode(ctx, plan):
+        raise ValueError("显存不足")
+
+    runner = PipelineRunner([FunctionStage("mask", explode)])
+    ctx = runner.run_page(PageContext(stats={}), StagePlan())
+    assert ctx.ok is False and "显存不足" in ctx.error
+    assert ctx.stats["mask_error"].endswith("显存不足"), "失败原因要能被上层看见"
+
+
+def test_no_bubble_page_keeps_original():
+    tmp = tempfile.mkdtemp(prefix="rmm_stage_")
+    source = os.path.join(tmp, "raw.jpg")
+    target = os.path.join(tmp, "out.jpg")
+    Image.new("RGB", (40, 40), (200, 200, 200)).save(source)
+
+    CALLS.clear()
+    pipeline = _stub_pipeline([])
+    assert pipeline.process_image(source, target) is True
+    assert os.path.exists(target) and CALLS.count("ocr") == 0, "没有气泡时不该跑 OCR"
+
+
+def test_full_page_runs_every_stage_and_fills_stats():
+    tmp = tempfile.mkdtemp(prefix="rmm_stage2_")
+    source = os.path.join(tmp, "raw.jpg")
+    target = os.path.join(tmp, "out.jpg")
+    Image.new("RGB", (60, 90), (255, 255, 255)).save(source)
+
+    CALLS.clear()
+    original = _patch_heavy(translate_result=["你好"])
+    try:
+        pipeline = _stub_pipeline([_Block((5, 5, 30, 40))])
+        hooks = []
+        pipeline.add_hook("after_translate", lambda event, ctx, plan: hooks.append(event))
+        stats = {}
+        assert pipeline.process_image(source, target, glossary="术语", stats=stats) is True
+    finally:
+        _restore(original)
+
+    assert CALLS == ["detect", "ocr", "translate", "inpaint", "render"], f"实际顺序 {CALLS}"
+    assert stats["bubbles"] == 1 and stats["failed_bubbles"] == 0 and stats["translated_ok"] == 1
+    assert hooks == ["after_translate"], "注册的钩子要被调用"
+    assert os.path.exists(target)
+
+
+def test_failed_translation_keeps_original_and_counts():
+    tmp = tempfile.mkdtemp(prefix="rmm_stage3_")
+    source = os.path.join(tmp, "raw.jpg")
+    target = os.path.join(tmp, "out.jpg")
+    Image.new("RGB", (60, 90), (255, 255, 255)).save(source)
+
+    CALLS.clear()
+    original = _patch_heavy(translate_result=["【翻译失败】请检查日志"])
+    block = _Block((5, 5, 30, 40), text="こんにちは")
+    try:
+        pipeline = _stub_pipeline([block])
+        stats = {}
+        assert pipeline.process_image(source, target, stats=stats) is True
+    finally:
+        _restore(original)
+
+    assert stats["failed_bubbles"] == 1 and stats["translated_ok"] == 0
+    assert block.translated_text == "こんにちは", "翻译失败要保留原文（不能把占位符画进成品图）"
+    assert block.translation_successful is False
+
+
+def test_batch_translation_exception_marks_all_bubbles_failed():
+    tmp = tempfile.mkdtemp(prefix="rmm_stage4_")
+    source = os.path.join(tmp, "raw.jpg")
+    target = os.path.join(tmp, "out.jpg")
+    Image.new("RGB", (60, 90), (255, 255, 255)).save(source)
+
+    CALLS.clear()
+    original = _patch_heavy(translate_result=RuntimeError("接口 500"))
+    try:
+        pipeline = _stub_pipeline([_Block((5, 5, 30, 40), text="こんにちは")])
+        stats = {}
+        assert pipeline.process_image(source, target, stats=stats) is True, "整批失败也要出图（保留原文）"
+    finally:
+        _restore(original)
+    assert stats["failed_bubbles"] == 1, "整批失败要按失败计数，交给上层重试"
+    assert os.path.exists(target)
+
+
+def test_plan_projects_translate_settings():
+    # 用临时库：StagePlan 是"从设置投影"的唯一入口，这里验证它真的读设置（不碰真库）
+    tmp_db = tempfile.mkdtemp(prefix="rmm_plan_db_")
+    helper = DBHelper(os.path.join(tmp_db, "plan.db"))
+    set_db(helper)
+    SettingsRepo(helper._database).set("saber_render_font_min", "9")
+    SettingsRepo(helper._database).set("saber_translate_item_retries", "4")
+    # config 模块在 import 时就把 db 绑定了，这里显式换成临时库
+    import core.saber.config as saber_config
+    original_db = saber_config.db
+    saber_config.db = helper
+    try:
+        plan = SaberPipeline.__new__(SaberPipeline).build_stage_plan(
+            target_language="zh", translator_key="deepseek", api_key="k", model_name="m",
+            glossary="g")
+        assert isinstance(plan.translate, TranslatePlan)
+        assert plan.translate.provider == "deepseek" and plan.translate.api_key == "k"
+        assert plan.translate.model == "m" and plan.translate.glossary == "g"
+        assert plan.translate.pair == ("ja", "zh")
+        assert plan.render.font_min == 9, "字号下限要来自设置"
+        assert plan.translate.item_retries == 4, "失败重试轮数要来自设置"
+        assert plan.enables("render") and not plan.enables("不存在")
+    finally:
+        saber_config.db = original_db
+        reset_db()
+
+
+def _run_all():
+    tests = [value for name, value in sorted(globals().items())
+             if name.startswith("test_") and callable(value)]
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print(f"  [PASS] {test.__name__}")
+        except AssertionError as error:
+            failed += 1
+            print(f"  [FAIL] {test.__name__}: {error}")
+        except Exception as error:      # noqa: BLE001
+            failed += 1
+            print(f"  [ERROR] {test.__name__}: {type(error).__name__}: {error}")
+    print(f"\n{len(tests) - failed}/{len(tests)} 项通过")
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(1 if _run_all() else 0)
