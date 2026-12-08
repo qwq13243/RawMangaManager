@@ -78,6 +78,8 @@ _CHECKS = (
     ("retry_count", int, 3),
     ("timeout", int, 60),
     ("reader_window_geometry", str, ""),
+    ("reader_direction", str, "rtl"),            # rtl(从右向左) / ltr(从左向右) / vertical(向下翻阅)
+    ("confirm_retranslate_chapter", bool, True), # 重新翻译已翻译章节前弹窗确认
     ("saber_model_provider", str, "siliconflow"),
     ("saber_api_key", str, ""),
     ("saber_base_url", str, "https://api.siliconflow.cn/v1"),

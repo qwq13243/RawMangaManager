@@ -256,6 +256,12 @@ class DBHelper:
     def update_chapter_read_status(self, chapter_id, status):
         self.repos.chapters.set_read_status(chapter_id, status)
 
+    def get_chapter_last_read_page(self, chapter_id):
+        return self.repos.chapters.get_last_read_page(chapter_id)
+
+    def update_chapter_last_read_page(self, chapter_id, page):
+        self.repos.chapters.set_last_read_page(chapter_id, page)
+
     def add_local_chapter(self, manga_id, chapter_str, title_original, local_path, source_site="local"):
         return self.repos.chapters.add_local(manga_id, chapter_str, title_original, local_path, source_site)
 

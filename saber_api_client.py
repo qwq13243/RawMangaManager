@@ -58,6 +58,7 @@ class TranslationWorker(JobThread):
             base_dir = task['base_dir']
             ch_title = task['ch_title']
             manga_id = int(task.get('manga_id') or 0)
+            force_retranslate = bool(task.get('force_retranslate', False))
             glossary = task.get('glossary', '') # 获取术语表
             # 若能定位漫画 ID，每章开始前读取数据库最新术语表，确保上一话自动追加的术语立刻生效
             try:
@@ -84,12 +85,14 @@ class TranslationWorker(JobThread):
             trans_dir = os.path.join(output_root, f"Trans_{ch_title}")
             os.makedirs(trans_dir, exist_ok=True)
             state_path = os.path.join(trans_dir, STATE_FILE_NAME)
-            previous_states = load_page_states(state_path)
+            previous_states = None if force_retranslate else load_page_states(state_path)
             state_exists = previous_states is not None
             _page_states = previous_states or {}
             failed_before = sum(1 for item in _page_states.values()
                                 if isinstance(item, dict) and item.get("status") != "ok")
-            if failed_before:
+            if force_retranslate:
+                self.log_signal.emit(f"强制重新翻译模式：{ch_title} 将覆盖已有译图并全部重翻")
+            elif failed_before:
                 self.log_signal.emit(f"检测到 {failed_before} 页上次未成功，将自动重试")
 
             try:
@@ -105,7 +108,7 @@ class TranslationWorker(JobThread):
                 total_imgs = len(images)
                 self.log_signal.emit(f"正在翻译: {ch_title} ({i+1}/{total}) - 共 {total_imgs} 页")
 
-                if not state_exists:
+                if not state_exists and not force_retranslate:
                     for src_path in images:
                         filename = os.path.basename(src_path)
                         if os.path.isfile(os.path.join(trans_dir, filename)):
@@ -170,10 +173,10 @@ class TranslationWorker(JobThread):
                     if not isinstance(page_state, dict):
                         page_state = {}
                     status = page_state.get("status")
-                    if os.path.exists(dst_path) and status == "ok":
+                    if not force_retranslate and os.path.exists(dst_path) and status == "ok":
                         ok_pages += 1
                         continue
-                    if os.path.exists(dst_path):
+                    if not force_retranslate and os.path.exists(dst_path):
                         self.log_signal.emit(f"  - [{img_idx+1}/{total_imgs}] 上次未成功，重试: {img_name}")
                     _page_states[img_name] = page_state
                     pending_pages.append((img_idx + 1, src_path, dst_path, img_name, page_state))

@@ -281,6 +281,18 @@ class ChapterRepo:
     def set_read_status(self, chapter_id: int, status: int) -> None:
         self.db.execute("UPDATE chapters SET read_status=? WHERE id=?", (int(status), int(chapter_id)))
 
+    def get_last_read_page(self, chapter_id: int) -> int:
+        row = self.db.query_one("SELECT last_read_page FROM chapters WHERE id=?", (int(chapter_id),))
+        if row is None:
+            return 0
+        try:
+            return max(0, int(row["last_read_page"] or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def set_last_read_page(self, chapter_id: int, page: int) -> None:
+        self.db.execute("UPDATE chapters SET last_read_page=? WHERE id=?", (max(0, int(page)), int(chapter_id)))
+
     def delete(self, chapter_id: int) -> None:
         self.db.execute("DELETE FROM chapters WHERE id=?", (int(chapter_id),))
 

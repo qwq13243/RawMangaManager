@@ -121,6 +121,7 @@ def _migrate_0_create_tables(db: Database, report: MigrationReport) -> None:
     for table, column, ddl in (
         ("chapters", "is_translated", "INTEGER DEFAULT 0"),
         ("chapters", "read_status", "INTEGER DEFAULT 0"),
+        ("chapters", "last_read_page", "INTEGER DEFAULT 0"),
         ("manga", "is_following", "INTEGER DEFAULT 1"),
         ("manga", "sort_order", "INTEGER DEFAULT 0"),
         ("manga", "glossary", "TEXT DEFAULT ''"),

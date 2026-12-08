@@ -79,11 +79,55 @@ def _split_text_region(
         return ans
 
 
+def _has_bubble_wall_between(line_u: TextLine, line_v: TextLine, img_gray: np.ndarray) -> bool:
+    """检测两条文本行之间是否存在白底黑边气泡隔墙（如左右紧贴或斜向接触的双气泡）。"""
+    if img_gray is None or img_gray.ndim != 2:
+        return False
+    im_h, im_w = img_gray.shape[:2]
+    ax1, ay1, ax2, ay2 = line_u.xyxy
+    bx1, by1, bx2, by2 = line_v.xyxy
+
+    if line_u.direction == 'v' and line_v.direction == 'v':
+        # 确保 left 在左、right 在右
+        if ax1 > bx1:
+            ax1, ay1, ax2, ay2, bx1, by1, bx2, by2 = bx1, by1, bx2, by2, ax1, ay1, ax2, ay2
+        gx1 = max(0, min(im_w, ax2 + 1))
+        gx2 = max(0, min(im_w, bx1))
+        ov_y1 = max(0, min(im_h, max(ay1, by1)))
+        ov_y2 = max(0, min(im_h, min(ay2, by2)))
+        if (gx2 - gx1) < 3 or (ov_y2 - ov_y1) < 8:
+            return False
+        corridor = img_gray[ov_y1:ov_y2, gx1:gx2]
+        # 仅在白底/亮底气泡间隙中检测黑色描边隔墙（避免把黑底白字气泡误判为隔墙）
+        if float(np.mean(corridor)) < 120.0:
+            return False
+        rows_with_ink = np.any(corridor < 90, axis=1)
+        return float(np.mean(rows_with_ink)) >= 0.55
+
+    if line_u.direction == 'h' and line_v.direction == 'h':
+        if ay1 > by1:
+            ax1, ay1, ax2, ay2, bx1, by1, bx2, by2 = bx1, by1, bx2, by2, ax1, ay1, ax2, ay2
+        gy1 = max(0, min(im_h, ay2 + 1))
+        gy2 = max(0, min(im_h, by1))
+        ov_x1 = max(0, min(im_w, max(ax1, bx1)))
+        ov_x2 = max(0, min(im_w, min(ax2, bx2)))
+        if (gy2 - gy1) < 3 or (ov_x2 - ov_x1) < 8:
+            return False
+        corridor = img_gray[gy1:gy2, ov_x1:ov_x2]
+        if float(np.mean(corridor)) < 120.0:
+            return False
+        cols_with_ink = np.any(corridor < 90, axis=0)
+        return float(np.mean(cols_with_ink)) >= 0.55
+
+    return False
+
+
 def _merge_textlines_to_regions(
     textlines: List[TextLine],
     width: int,
     height: int,
-    edge_ratio_threshold: float = 0.0
+    edge_ratio_threshold: float = 0.0,
+    img_gray: np.ndarray = None,
 ) -> List[TextBlock]:
     """
     Merge text lines into text regions (blocks).
@@ -101,6 +145,8 @@ def _merge_textlines_to_regions(
         line_u = textlines[u]
         line_v = textlines[v]
         if can_merge_textlines(line_u, line_v):
+            if img_gray is not None and _has_bubble_wall_between(line_u, line_v, img_gray):
+                continue
             poly_dist = line_u.poly_distance(line_v)
             G.add_edge(u, v, distance=poly_dist)
             edge_distances[(u, v)] = poly_dist
@@ -226,7 +272,8 @@ def merge_textlines(
     image_width: int,
     image_height: int,
     edge_ratio_threshold: float = 0.0,
-    verbose: bool = False
+    verbose: bool = False,
+    img_gray: np.ndarray = None,
 ) -> List[TextBlock]:
     """
     Merge text lines into text blocks.
@@ -235,7 +282,7 @@ def merge_textlines(
         return []
     
     blocks = _merge_textlines_to_regions(
-        textlines, image_width, image_height, edge_ratio_threshold
+        textlines, image_width, image_height, edge_ratio_threshold, img_gray=img_gray
     )
     
     if verbose:

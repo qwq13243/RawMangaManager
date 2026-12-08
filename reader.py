@@ -1,6 +1,7 @@
 import re
 import os
 import json
+import logging
 from collections import OrderedDict
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene,
                                QGraphicsPixmapItem, QApplication, QComboBox, QHBoxLayout,
@@ -9,19 +10,27 @@ from PySide6.QtGui import QPixmap, Qt, QWheelEvent, QMouseEvent, QKeyEvent, QPai
 from PySide6.QtCore import Signal, QPoint, QTimer, QEvent, QRectF, QThread
 
 from core.database import db
+from core.tasks import resource_locks, task_center
 from app.services.translation_state import STATE_FILE_NAME, iter_raw_images, load_page_states, save_page_states
+
+logger = logging.getLogger("MangaReader")
+
+_RETRANS_LOCK_OWNER = "阅读器单页重翻"
+_VERTICAL_GAP = 8
 
 
 class _SinglePageRetranslateThread(QThread):
-    """阅读器后台单页重翻线程：不阻塞看图，完成后更新页状态清单并通知刷新。"""
+    """阅读器后台单页重翻线程：持有全局翻译互斥锁，完成后更新页状态清单并通知刷新。"""
 
     done_signal = Signal(bool, str, int)   # ok, dst_path, failed_bubbles
 
-    def __init__(self, src_path: str, dst_path: str, glossary: str = "", parent=None):
+    def __init__(self, src_path: str, dst_path: str, glossary: str = "",
+                 lock_keys=None, parent=None):
         super().__init__(parent)
         self.src_path = src_path
         self.dst_path = dst_path
         self.glossary = glossary or ""
+        self.lock_keys = list(lock_keys or [])
 
     def run(self):
         stats = {}
@@ -45,9 +54,18 @@ class _SinglePageRetranslateThread(QThread):
             save_page_states(state_path, states)
             self.done_signal.emit(bool(ok and os.path.isfile(self.dst_path)), self.dst_path, failed_bubbles)
         except Exception as err:      # noqa: BLE001
-            import logging
-            logging.getLogger("MangaReader").error("单页重翻失败: %s", err, exc_info=True)
+            logger.error("单页重翻失败: %s", err, exc_info=True)
             self.done_signal.emit(False, self.dst_path, -1)
+        finally:
+            if self.lock_keys:
+                resource_locks.release(self.lock_keys, owner=_RETRANS_LOCK_OWNER)
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:      # noqa: BLE001
+                pass
+
 
 class PageCache:
     """按 (路径, mtime) 缓存 QPixmap：翻页/拼页/来回翻不再重复解码大图。"""
@@ -93,6 +111,7 @@ _page_cache = PageCache()
 def natural_sort_key(s):
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
 
+
 class ReaderView(QGraphicsView):
     click_left = Signal()
     click_right = Signal()
@@ -101,11 +120,14 @@ class ReaderView(QGraphicsView):
     def __init__(self, scene, parent=None):
         super().__init__(scene, parent)
         self.setDragMode(QGraphicsView.ScrollHandDrag)
-        # 增加平滑缩放和抗锯齿渲染
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.click_pos = QPoint()
+        self.vertical_scroll_mode = False
 
     def wheelEvent(self, event: QWheelEvent):
+        if self.vertical_scroll_mode and not (event.modifiers() & Qt.ControlModifier):
+            super().wheelEvent(event)
+            return
         if event.angleDelta().y() > 0:
             self.scale(1.15, 1.15)
         else:
@@ -125,62 +147,93 @@ class ReaderView(QGraphicsView):
             elif event.button() == Qt.MiddleButton:
                 self.click_middle.emit()
 
+
 class MangaReader(QWidget):
     finished_reading = Signal()
+    prev_chapter_requested = Signal()
+    page_changed = Signal(int)
 
-    def __init__(self, images_or_dir, parent=None, raw_path=None, trans_path=None, chapter_title=None, glossary=""):
+    def __init__(self, images_or_dir, parent=None, raw_path=None, trans_path=None,
+                 chapter_title=None, glossary="", start_page=0):
         super().__init__(parent)
-        self.setWindowFlag(Qt.Window) # 确保作为独立窗口浮动
+        self.setWindowFlag(Qt.Window)
 
         self._window_state_restored = False
         self._save_geometry_timer = QTimer(self)
         self._save_geometry_timer.setSingleShot(True)
         self._save_geometry_timer.timeout.connect(self._save_window_state)
-        
-        # 初始化路径
+
         self.raw_path = raw_path
         self.trans_path = trans_path
         self.chapter_title = chapter_title or ""
         self.glossary = glossary or ""
         self._retrans_thread = None
-        
+        self._closed_by_navigation = False
+        self._vertical_items = []        # list of (QGraphicsPixmapItem, y_top, y_bottom)
+        self._syncing_scroll = False
+
+        saved_dir = str(db.get_setting("reader_direction", "rtl") or "rtl").strip().lower()
+        self.read_direction = saved_dir if saved_dir in ("rtl", "ltr", "vertical") else "rtl"
+
         # 确定当前模式和图片列表
         if isinstance(images_or_dir, list):
             self.images = sorted(images_or_dir, key=natural_sort_key)
-            # 尝试推断当前是生肉还是熟肉
             if self.images and "Trans_" in self.images[0]:
                 self.current_mode = "trans"
             else:
                 self.current_mode = "raw"
         else:
-            # 如果传入的是目录路径（兼容性处理）
             self.images = self._load_images_from_dir(images_or_dir)
             if self.trans_path and os.path.normpath(images_or_dir) == os.path.normpath(self.trans_path):
                 self.current_mode = "trans"
             else:
                 self.current_mode = "raw"
-                
-        self.current_index = 0
+
+        # 解析初始页码（支持 int 或 "last"）
+        if not self.images:
+            self.current_index = 0
+        elif start_page == "last":
+            self.current_index = len(self.images) - 1
+        else:
+            try:
+                self.current_index = max(0, min(int(start_page or 0), len(self.images) - 1))
+            except (TypeError, ValueError):
+                self.current_index = 0
+
         self.merge_mode = None
         self.merge_gap = 0
         self.merge_offset = 1
         self._update_window_title()
-        
+
         # UI 初始化
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        
-        # [新增] 顶部工具栏
+
         self.top_bar = QWidget()
         self.top_bar.setStyleSheet("background-color: #f0f0f0; border-bottom: 1px solid #ccc;")
         self.top_bar.setFixedHeight(40)
         top_layout = QHBoxLayout(self.top_bar)
         top_layout.setContentsMargins(10, 5, 10, 5)
-        
+
         self.lbl_page = QLabel("页码:")
         self.combo_page = QComboBox()
-        self.combo_page.setFocusPolicy(Qt.NoFocus) # 防止抢占键盘焦点
+        self.combo_page.setFocusPolicy(Qt.NoFocus)
         self.combo_page.currentIndexChanged.connect(self.on_page_selected)
+
+        self.combo_direction = QComboBox()
+        self.combo_direction.setFocusPolicy(Qt.NoFocus)
+        self.combo_direction.addItem("从右向左 (日漫)", "rtl")
+        self.combo_direction.addItem("从左向右 (常规)", "ltr")
+        self.combo_direction.addItem("向下翻阅 (条漫)", "vertical")
+        dir_idx = self.combo_direction.findData(self.read_direction)
+        self.combo_direction.setCurrentIndex(dir_idx if dir_idx >= 0 else 0)
+        self.combo_direction.setToolTip(
+            "翻页方向设置：\n"
+            "• 从右向左：左键 / ← 下一页，右键 / → 上一页\n"
+            "• 从左向右：右键 / → 下一页，左键 / ← 上一页\n"
+            "• 向下翻阅：滚轮连续滚动（Ctrl+滚轮缩放），左键 / ↓ 向下，右键 / ↑ 向上"
+        )
+        self.combo_direction.currentIndexChanged.connect(self.on_direction_changed)
 
         self.btn_merge_prev = QPushButton("与上一页拼页")
         self.btn_merge_prev.setFocusPolicy(Qt.NoFocus)
@@ -200,30 +253,32 @@ class MangaReader(QWidget):
         self.btn_retranslate.clicked.connect(self.retranslate_current_page)
         if not self.raw_path:
             self.btn_retranslate.setEnabled(False)
-        
+
         self.lbl_mode = QLabel(f"当前: {'熟肉' if self.current_mode == 'trans' else '生肉'}")
         self.lbl_mode.setStyleSheet("font-weight: bold; color: #333;")
-        
+
         top_layout.addWidget(self.lbl_page)
         top_layout.addWidget(self.combo_page)
+        top_layout.addWidget(self.combo_direction)
         top_layout.addWidget(self.btn_merge_prev)
         top_layout.addWidget(self.btn_merge_next)
         top_layout.addWidget(self.btn_merge_cancel)
         top_layout.addWidget(self.btn_retranslate)
         top_layout.addStretch()
         top_layout.addWidget(self.lbl_mode)
-        
+
         layout.addWidget(self.top_bar)
-        
+
         self.scene = QGraphicsScene(self)
         self.view = ReaderView(self.scene, self)
-        self.view.click_left.connect(self.next_page)
-        self.view.click_right.connect(self.prev_page)
-        self.view.click_middle.connect(self.toggle_mode) # [新增] 中键切换
+        self.view.click_left.connect(self._on_view_left_click)
+        self.view.click_right.connect(self._on_view_right_click)
+        self.view.click_middle.connect(self.toggle_mode)
+        self.view.verticalScrollBar().valueChanged.connect(self._on_vertical_scrolled)
         self.view.installEventFilter(self)
-        
+
         layout.addWidget(self.view)
-        
+
         self.pixmap_item_left = QGraphicsPixmapItem()
         self.pixmap_item_left.setTransformationMode(Qt.SmoothTransformation)
         self.scene.addItem(self.pixmap_item_left)
@@ -232,10 +287,10 @@ class MangaReader(QWidget):
         self.pixmap_item_right.setTransformationMode(Qt.SmoothTransformation)
         self.pixmap_item_right.setVisible(False)
         self.scene.addItem(self.pixmap_item_right)
-        
-        self._restore_window_state()
 
-        # 初始化下拉框
+        self._restore_window_state()
+        self._apply_direction_ui()
+
         self.update_page_combo()
         self.load_image()
 
@@ -244,6 +299,42 @@ class MangaReader(QWidget):
             self.keyPressEvent(event)
             return True
         return super().eventFilter(obj, event)
+
+    def _apply_direction_ui(self):
+        is_vertical = (self.read_direction == "vertical")
+        self.view.vertical_scroll_mode = is_vertical
+        for btn in (self.btn_merge_prev, self.btn_merge_next, self.btn_merge_cancel):
+            btn.setVisible(not is_vertical)
+        if is_vertical:
+            self.merge_mode = None
+
+    def on_direction_changed(self):
+        new_dir = str(self.combo_direction.currentData() or "rtl")
+        if new_dir == self.read_direction:
+            return
+        self.read_direction = new_dir
+        db.set_setting("reader_direction", new_dir)
+        self._apply_direction_ui()
+        self.load_image()
+        self.view.setFocus()
+
+    def _on_view_left_click(self):
+        if self.read_direction == "ltr":
+            self.prev_page()
+        elif self.read_direction == "vertical":
+            self._vertical_step(1)
+        else:
+            # rtl
+            self.next_page()
+
+    def _on_view_right_click(self):
+        if self.read_direction == "ltr":
+            self.next_page()
+        elif self.read_direction == "vertical":
+            self._vertical_step(-1)
+        else:
+            # rtl
+            self.prev_page()
 
     def _update_window_title(self):
         total = len(self.images)
@@ -256,6 +347,12 @@ class MangaReader(QWidget):
         self.setWindowTitle(title)
 
     def _current_content_rect(self) -> QRectF:
+        if self.read_direction == "vertical" and self._vertical_items:
+            rect = QRectF()
+            for item, _y1, _y2 in self._vertical_items:
+                r = item.sceneBoundingRect()
+                rect = rect.united(r) if rect.isValid() else r
+            return rect
         rect = QRectF()
         if self.pixmap_item_left.isVisible() and not self.pixmap_item_left.pixmap().isNull():
             rect = self.pixmap_item_left.sceneBoundingRect()
@@ -306,7 +403,6 @@ class MangaReader(QWidget):
         valid_exts = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff')
         images = []
         try:
-            # 避免使用 glob.glob，改用 os.listdir
             files = os.listdir(directory)
             for f in files:
                 full = os.path.join(directory, f)
@@ -315,10 +411,10 @@ class MangaReader(QWidget):
                     if ext in valid_exts:
                         if "Trans_" not in os.path.basename(f) and "Trans_" not in f.replace(directory, ""):
                             images.append(full)
-                        elif "Trans_" in directory: # 如果本身就是翻译目录，则保留
+                        elif "Trans_" in directory:
                             images.append(full)
         except Exception as e:
-            print(f"Error loading images: {e}")
+            logger.warning("Error loading images: %s", e)
         return sorted(images, key=natural_sort_key)
 
     def update_page_combo(self):
@@ -331,39 +427,44 @@ class MangaReader(QWidget):
             self.combo_page.setCurrentIndex(self.current_index)
         self.combo_page.blockSignals(False)
 
+    def _emit_page_progress(self):
+        if 0 <= self.current_index < len(self.images):
+            self.page_changed.emit(self.current_index)
+
     def on_page_selected(self, index):
         if 0 <= index < len(self.images):
             self.current_index = index
-            self.load_image()
-            # 重新聚焦到 View，确保键盘翻页可用
+            if self.read_direction == "vertical" and self._vertical_items:
+                self._scroll_to_vertical_page(index)
+                self._update_window_title()
+                self._emit_page_progress()
+            else:
+                self.load_image()
             self.view.setFocus()
 
     def toggle_mode(self):
-        # 只有当两个路径都存在时才能切换
         if not self.raw_path or not self.trans_path:
             return
-            
+
         target_mode = "trans" if self.current_mode == "raw" else "raw"
         target_path = self.trans_path if target_mode == "trans" else self.raw_path
-        
+
         if not os.path.exists(target_path):
-            print(f"切换失败，目录不存在: {target_path}")
+            logger.warning("切换失败，目录不存在: %s", target_path)
             return
-            
+
         new_images = self._load_images_from_dir(target_path)
         if not new_images:
-            print(f"切换失败，目录无图片: {target_path}")
+            logger.warning("切换失败，目录无图片: %s", target_path)
             return
-            
-        # 尝试保持当前页码进度
-        # 如果新列表长度不够，则回退到最后一页
+
         if self.current_index >= len(new_images):
             self.current_index = len(new_images) - 1
-            
+
         self.images = new_images
         self.current_mode = target_mode
         self.lbl_mode.setText(f"当前: {'熟肉' if self.current_mode == 'trans' else '生肉'}")
-        
+
         self.update_page_combo()
         self.load_image()
 
@@ -395,17 +496,48 @@ class MangaReader(QWidget):
             self.trans_path = trans_dir
         return src_path, os.path.join(trans_dir, os.path.basename(src_path))
 
+    def _active_external_translate_owner(self) -> str:
+        """检查外部是否有翻译任务正在运行（防止 GPU 并发冲突与文件互相覆盖）。"""
+        owner = resource_locks.owner("translate")
+        if owner:
+            return owner
+        for key in task_center.running_keys():
+            if "translate" in str(key).lower():
+                return str(key)
+        return ""
+
     def retranslate_current_page(self):
-        """后台重新翻译当前页并在完成后立刻刷新显示。"""
+        """后台重新翻译当前页并在完成后立刻刷新显示（与外部翻译任务互斥）。"""
         if self._retrans_thread is not None and self._retrans_thread.isRunning():
             return
+        busy = self._active_external_translate_owner()
+        if busy:
+            QMessageBox.information(
+                self, "翻译任务占用中",
+                f"当前后台正在执行翻译任务（{busy}）。\n"
+                "为避免显存冲突与图片/状态文件互相覆盖，请等待当前翻译结束或先取消后再重翻当前页。",
+            )
+            return
+
         src_path, dst_path = self._resolve_current_retranslate_paths()
         if not src_path or not dst_path:
             QMessageBox.warning(self, "提示", "找不到当前页对应的生肉原图，无法重翻。")
             return
+
+        lock_keys = ["translate"]
+        if not resource_locks.acquire(lock_keys, owner=_RETRANS_LOCK_OWNER):
+            conflict = resource_locks.conflict_for(lock_keys) or "翻译任务"
+            QMessageBox.information(
+                self, "翻译任务占用中",
+                f"当前后台正在执行翻译任务（{conflict}），请稍后再试。",
+            )
+            return
+
         self.btn_retranslate.setEnabled(False)
         self.btn_retranslate.setText("⏳ 重翻中...")
-        thread = _SinglePageRetranslateThread(src_path, dst_path, glossary=self.glossary, parent=self)
+        thread = _SinglePageRetranslateThread(
+            src_path, dst_path, glossary=self.glossary, lock_keys=lock_keys, parent=self
+        )
         thread.done_signal.connect(self._on_retranslate_done)
         self._retrans_thread = thread
         thread.start()
@@ -436,7 +568,7 @@ class MangaReader(QWidget):
             self.lbl_mode.setText("当前: 熟肉（已重翻）")
 
     def merge_with_prev(self):
-        if len(self.images) <= 1:
+        if len(self.images) <= 1 or self.read_direction == "vertical":
             self.merge_mode = None
             return
         self.merge_mode = "spread"
@@ -444,7 +576,7 @@ class MangaReader(QWidget):
         self.load_image()
 
     def merge_with_next(self):
-        if len(self.images) <= 1:
+        if len(self.images) <= 1 or self.read_direction == "vertical":
             self.merge_mode = None
             return
         self.merge_mode = "spread"
@@ -456,63 +588,165 @@ class MangaReader(QWidget):
         self.merge_offset = 1
         self.load_image()
 
-    def load_image(self):
-        if 0 <= self.current_index < len(self.images):
-            pixmap = _page_cache.get(self.images[self.current_index])
+    def _clear_vertical_items(self):
+        for item, _y1, _y2 in self._vertical_items:
+            self.scene.removeItem(item)
+        self._vertical_items.clear()
 
-            if self.merge_mode == "spread":
-                other_index = self.current_index + self.merge_offset
-                if 0 <= other_index < len(self.images):
-                    other_pixmap = _page_cache.get(self.images[other_index])
-                    self.pixmap_item_left.setPixmap(other_pixmap)
-                    self.pixmap_item_left.setPos(0, 0)
-                    self.pixmap_item_left.setVisible(True)
+    def _load_vertical_strip(self):
+        """向下翻阅模式：把全章竖直拼接进 QGraphicsScene，按视口宽度自适应并支持平滑滚动。"""
+        self.pixmap_item_left.setVisible(False)
+        self.pixmap_item_right.setVisible(False)
+        self._clear_vertical_items()
 
-                    self.pixmap_item_right.setPixmap(pixmap)
-                    self.pixmap_item_right.setPos(other_pixmap.width() + self.merge_gap, 0)
-                    self.pixmap_item_right.setVisible(True)
-                else:
-                    self.pixmap_item_left.setPixmap(QPixmap())
-                    self.pixmap_item_left.setPos(0, 0)
-                    self.pixmap_item_left.setVisible(False)
+        pixmaps = [QPixmap(p) for p in self.images]
+        max_w = max((pm.width() for pm in pixmaps if not pm.isNull()), default=800)
+        y = 0.0
+        for pm in pixmaps:
+            item = QGraphicsPixmapItem(pm)
+            item.setTransformationMode(Qt.SmoothTransformation)
+            x = (max_w - pm.width()) / 2.0 if not pm.isNull() else 0.0
+            item.setPos(x, y)
+            self.scene.addItem(item)
+            h = float(pm.height()) if not pm.isNull() else 0.0
+            self._vertical_items.append((item, y, y + h))
+            y += h + _VERTICAL_GAP
 
-                    self.pixmap_item_right.setPixmap(pixmap)
-                    self.pixmap_item_right.setPos(0, 0)
-                    self.pixmap_item_right.setVisible(True)
+        rect = self._current_content_rect()
+        if rect.isValid():
+            self.scene.setSceneRect(rect)
+        self._update_window_title()
+        self.combo_page.blockSignals(True)
+        if 0 <= self.current_index < self.combo_page.count():
+            self.combo_page.setCurrentIndex(self.current_index)
+        self.combo_page.blockSignals(False)
+        self._emit_page_progress()
+        QTimer.singleShot(10, self._fit_vertical_and_scroll)
+
+    def _fit_vertical_and_scroll(self):
+        if self.read_direction != "vertical" or not self._vertical_items:
+            return
+        rect = self._current_content_rect()
+        if not rect.isValid() or rect.width() <= 0:
+            return
+        vw = max(100, self.view.viewport().width() - 24)
+        scale = vw / rect.width()
+        self.view.resetTransform()
+        self.view.scale(scale, scale)
+        self._scroll_to_vertical_page(self.current_index)
+
+    def _scroll_to_vertical_page(self, index: int):
+        if not (0 <= index < len(self._vertical_items)):
+            return
+        item, y_top, _y_bottom = self._vertical_items[index]
+        self._syncing_scroll = True
+        try:
+            self.view.ensureVisible(item.sceneBoundingRect().left(), y_top, 10, 10, 0, 0)
+            # 对齐到该页顶部
+            top_pt = self.view.mapFromScene(0, y_top)
+            sb = self.view.verticalScrollBar()
+            sb.setValue(sb.value() + top_pt.y())
+        finally:
+            self._syncing_scroll = False
+
+    def _on_vertical_scrolled(self, _value: int):
+        if self.read_direction != "vertical" or not self._vertical_items or self._syncing_scroll:
+            return
+        center_scene_y = self.view.mapToScene(0, self.view.viewport().height() // 3).y()
+        new_idx = self.current_index
+        for idx, (_item, y_top, y_bottom) in enumerate(self._vertical_items):
+            if y_top <= center_scene_y <= y_bottom + _VERTICAL_GAP:
+                new_idx = idx
+                break
+        if new_idx != self.current_index:
+            self.current_index = new_idx
+            self._update_window_title()
+            self.combo_page.blockSignals(True)
+            if 0 <= new_idx < self.combo_page.count():
+                self.combo_page.setCurrentIndex(new_idx)
+            self.combo_page.blockSignals(False)
+            self._emit_page_progress()
+
+    def _vertical_step(self, direction: int):
+        """向下翻阅模式按 ↑/↓ 或左/右键：按视口步进滚动，到顶回上一话、到底进下一话。"""
+        sb = self.view.verticalScrollBar()
+        step = max(120, int(self.view.viewport().height() * 0.82))
+        if direction > 0:
+            if sb.value() >= sb.maximum() - 4:
+                self._trigger_next_chapter()
             else:
-                self.pixmap_item_left.setPixmap(pixmap)
+                sb.setValue(min(sb.maximum(), sb.value() + step))
+        else:
+            if sb.value() <= sb.minimum() + 4:
+                self._trigger_prev_chapter()
+            else:
+                sb.setValue(max(sb.minimum(), sb.value() - step))
+
+    def load_image(self):
+        if not (0 <= self.current_index < len(self.images)):
+            return
+        if self.read_direction == "vertical":
+            self._load_vertical_strip()
+            return
+
+        self._clear_vertical_items()
+        pixmap = _page_cache.get(self.images[self.current_index])
+
+        if self.merge_mode == "spread":
+            other_index = self.current_index + self.merge_offset
+            if 0 <= other_index < len(self.images):
+                other_pixmap = _page_cache.get(self.images[other_index])
+                # RTL（从右向左）：后页在左、当前页在右；LTR（从左向右）：当前页在左、后页在右
+                if self.read_direction == "ltr":
+                    left_pm, right_pm = (pixmap, other_pixmap) if self.merge_offset >= 0 else (other_pixmap, pixmap)
+                else:
+                    left_pm, right_pm = (other_pixmap, pixmap) if self.merge_offset >= 0 else (pixmap, other_pixmap)
+                self.pixmap_item_left.setPixmap(left_pm)
                 self.pixmap_item_left.setPos(0, 0)
                 self.pixmap_item_left.setVisible(True)
 
-                self.pixmap_item_right.setPixmap(QPixmap())
-                self.pixmap_item_right.setPos(0, 0)
-                self.pixmap_item_right.setVisible(False)
+                self.pixmap_item_right.setPixmap(right_pm)
+                self.pixmap_item_right.setPos(left_pm.width() + self.merge_gap, 0)
+                self.pixmap_item_right.setVisible(True)
+            else:
+                self.pixmap_item_left.setPixmap(QPixmap())
+                self.pixmap_item_left.setPos(0, 0)
+                self.pixmap_item_left.setVisible(False)
 
-            rect = self._current_content_rect()
-            if rect.isValid():
-                self.scene.setSceneRect(rect)
-            self._update_window_title()
-            
-            # 同步下拉框状态（防止翻页后下拉框不同步）
-            self.combo_page.blockSignals(True)
-            self.combo_page.setCurrentIndex(self.current_index)
-            self.combo_page.blockSignals(False)
-            
-            screen = QApplication.primaryScreen().availableGeometry()
-            rect = self.scene.sceneRect()
-            target_w = min(int(rect.width()) + 40, screen.width() - 100)
-            target_h = min(int(rect.height()) + 80, screen.height() - 100)
-            
-            # 只有当窗口明显过小的时候才去 resize，避免每次翻页都抖动
-            if not self._window_state_restored and (self.width() < 200 or self.height() < 200):
-                self.resize(target_w, target_h)
-            
-            # 使用 QTimer 延迟 10 毫秒执行缩放，等待窗口真正计算好尺寸
-            QTimer.singleShot(10, self.fit_image)
-            QTimer.singleShot(60, self._prefetch_neighbors)
+                self.pixmap_item_right.setPixmap(pixmap)
+                self.pixmap_item_right.setPos(0, 0)
+                self.pixmap_item_right.setVisible(True)
+        else:
+            self.pixmap_item_left.setPixmap(pixmap)
+            self.pixmap_item_left.setPos(0, 0)
+            self.pixmap_item_left.setVisible(True)
+
+            self.pixmap_item_right.setPixmap(QPixmap())
+            self.pixmap_item_right.setPos(0, 0)
+            self.pixmap_item_right.setVisible(False)
+
+        rect = self._current_content_rect()
+        if rect.isValid():
+            self.scene.setSceneRect(rect)
+        self._update_window_title()
+
+        self.combo_page.blockSignals(True)
+        self.combo_page.setCurrentIndex(self.current_index)
+        self.combo_page.blockSignals(False)
+        self._emit_page_progress()
+
+        screen = QApplication.primaryScreen().availableGeometry()
+        rect = self.scene.sceneRect()
+        target_w = min(int(rect.width()) + 40, screen.width() - 100)
+        target_h = min(int(rect.height()) + 80, screen.height() - 100)
+
+        if not self._window_state_restored and (self.width() < 200 or self.height() < 200):
+            self.resize(target_w, target_h)
+
+        QTimer.singleShot(10, self.fit_image)
+        QTimer.singleShot(60, self._prefetch_neighbors)
 
     def _prefetch_neighbors(self):
-        """预取前后各两页（读盘+解码在后台事件循环里做，翻页时体感明显更快）。"""
         for offset in (1, 2, -1, -2):
             index = self.current_index + offset
             if 0 <= index < len(self.images):
@@ -522,12 +756,14 @@ class MangaReader(QWidget):
                     pass
 
     def fit_image(self):
+        if self.read_direction == "vertical":
+            self._fit_vertical_and_scroll()
+            return
         rect = self._current_content_rect()
         if rect.isValid():
             self.view.fitInView(rect, Qt.KeepAspectRatio)
 
     def resizeEvent(self, event):
-        # 当窗口被用户拉伸或初始展示时，自动贴合尺寸
         super().resizeEvent(event)
         self.fit_image()
         self._schedule_save_window_state()
@@ -538,15 +774,30 @@ class MangaReader(QWidget):
 
     def closeEvent(self, event):
         try:
+            if not self._closed_by_navigation:
+                self._emit_page_progress()
             self._save_window_state()
         finally:
             super().closeEvent(event)
 
+    def _trigger_next_chapter(self):
+        self._closed_by_navigation = True
+        self.finished_reading.emit()
+        self.close()
+
+    def _trigger_prev_chapter(self):
+        self._closed_by_navigation = True
+        self.prev_chapter_requested.emit()
+        self.close()
+
     def next_page(self):
+        if self.read_direction == "vertical":
+            self._vertical_step(1)
+            return
+
         if self.merge_mode == "spread":
             if self.current_index + 2 >= len(self.images):
-                self.finished_reading.emit()
-                self.close()
+                self._trigger_next_chapter()
                 return
             self.current_index += 2
             self.load_image()
@@ -557,11 +808,17 @@ class MangaReader(QWidget):
             self.load_image()
             return
 
-        self.finished_reading.emit()
-        self.close()
+        self._trigger_next_chapter()
 
     def prev_page(self):
+        if self.read_direction == "vertical":
+            self._vertical_step(-1)
+            return
+
         if self.merge_mode == "spread":
+            if self.current_index <= 0:
+                self._trigger_prev_chapter()
+                return
             self.current_index = max(0, self.current_index - 2)
             self.load_image()
             return
@@ -569,21 +826,50 @@ class MangaReader(QWidget):
         if self.current_index > 0:
             self.current_index -= 1
             self.load_image()
+            return
+
+        self._trigger_prev_chapter()
 
     def keyPressEvent(self, event: QKeyEvent):
-        if event.key() == Qt.Key_Right:
-            self.next_page()
-        elif event.key() == Qt.Key_Left:
-            self.prev_page()
-        elif event.key() == Qt.Key_Space: # [新增] 空格键切换模式
+        key = event.key()
+        if self.read_direction == "vertical":
+            if key in (Qt.Key_Down, Qt.Key_PageDown):
+                self._vertical_step(1)
+                return
+            if key in (Qt.Key_Up, Qt.Key_PageUp):
+                self._vertical_step(-1)
+                return
+            if key == Qt.Key_Right:
+                self.next_page()
+                return
+            if key == Qt.Key_Left:
+                self.prev_page()
+                return
+        elif self.read_direction == "rtl":
+            if key in (Qt.Key_Left, Qt.Key_Down, Qt.Key_PageDown):
+                self.next_page()
+                return
+            if key in (Qt.Key_Right, Qt.Key_Up, Qt.Key_PageUp):
+                self.prev_page()
+                return
+        else:
+            # ltr
+            if key in (Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown):
+                self.next_page()
+                return
+            if key in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp):
+                self.prev_page()
+                return
+
+        if key == Qt.Key_Space:
             self.toggle_mode()
-        elif event.key() == Qt.Key_1:
+        elif key == Qt.Key_1:
             self.merge_with_prev()
-        elif event.key() == Qt.Key_2:
+        elif key == Qt.Key_2:
             self.merge_with_next()
-        elif event.key() == Qt.Key_3:
+        elif key == Qt.Key_3:
             self.cancel_merge()
-        elif event.key() == Qt.Key_R:
+        elif key == Qt.Key_R:
             self.retranslate_current_page()
         else:
             super().keyPressEvent(event)

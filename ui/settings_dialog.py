@@ -62,7 +62,14 @@ class SettingsDialog(QDialog):
         self.spin_download_concurrency.setValue(max(1, min(16, dl_conc)))
         self.spin_download_concurrency.setToolTip("单章内同时下载的图片数量（默认 5）")
         form_general.addRow("图片下载并发数", self.spin_download_concurrency)
-        
+
+        self.cb_confirm_retranslate = QCheckBox("重新翻译已翻译章节前弹出确认提示")
+        self.cb_confirm_retranslate.setChecked(db.get_setting("confirm_retranslate_chapter", "1") == "1")
+        self.cb_confirm_retranslate.setToolTip(
+            "当「翻译选中」或「启动机翻」包含已翻译章节时，弹窗确认是否覆盖重翻；取消勾选则直接覆盖重翻。"
+        )
+        form_general.addRow("重翻确认提示", self.cb_confirm_retranslate)
+
         self.toolbox.addItem(page_general, "常规设置")
         
         # --- Page 2: 翻译设置 ---
@@ -554,6 +561,7 @@ class SettingsDialog(QDialog):
         db.set_setting("base_dir", self.dir_input.text())
         db.set_setting("retry_count", self.retry.text())
         db.set_setting("download_concurrency", str(self.spin_download_concurrency.value()))
+        db.set_setting("confirm_retranslate_chapter", "1" if self.cb_confirm_retranslate.isChecked() else "0")
         
         # Translation
         provider = self.provider_combo.currentText()

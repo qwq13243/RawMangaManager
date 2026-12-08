@@ -168,6 +168,21 @@ def can_merge_textlines(a, b,
     angle_diff = abs(a.angle - b.angle)
     if angle_diff > 15 * np.pi / 180:
         return False
+
+    # 连接气泡（葫芦/雪人双气泡）防误合并：
+    # 同一气泡内相邻竖排行的纵向投影高度重叠率通常接近 100%，而上下错位的双气泡边界行重叠率极低
+    ax1, ay1, ax2, ay2 = a.xyxy
+    bx1, by1, bx2, by2 = b.xyxy
+    if a.direction == 'v' and b.direction == 'v':
+        overlap_y = max(0, min(ay2, by2) - max(ay1, by1))
+        min_h = max(1, min(ay2 - ay1, by2 - by1))
+        if overlap_y / float(min_h) < 0.40:
+            return False
+    elif a.direction == 'h' and b.direction == 'h':
+        overlap_x = max(0, min(ax2, bx2) - max(ax1, bx1))
+        min_w = max(1, min(ax2 - ax1, bx2 - bx1))
+        if overlap_x / float(min_w) < 0.40:
+            return False
     
     # Distance within acceptable range
     if dist < char_size * char_gap_tolerance:

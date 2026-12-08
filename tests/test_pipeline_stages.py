@@ -383,6 +383,33 @@ def test_vertical_auto_font_size_respects_narrow_bubble_width():
     assert 12 <= size <= 28, f"狭长竖排气泡字号应适配宽度 60px，实际 {size}"
 
 
+def test_connected_double_bubble_not_merged():
+    import numpy as np
+    from core.saber.data_types import TextLine
+    from core.saber.detector_utils.textline_merge import merge_textlines
+
+    # 1. 上下错位双气泡（白底连体葫芦气泡）
+    upper = [
+        TextLine(pts=np.array([[241, 16], [282, 16], [282, 125], [241, 125]], dtype=np.int32)),
+        TextLine(pts=np.array([[202, 20], [236, 20], [236, 260], [202, 260]], dtype=np.int32)),
+    ]
+    lower = [
+        TextLine(pts=np.array([[142, 204], [180, 204], [180, 433], [142, 433]], dtype=np.int32)),
+        TextLine(pts=np.array([[96, 205], [136, 205], [136, 660], [96, 660]], dtype=np.int32)),
+        TextLine(pts=np.array([[50, 207], [87, 207], [87, 545], [50, 545]], dtype=np.int32)),
+    ]
+    blocks = merge_textlines(upper + lower, 506, 678)
+    assert len(blocks) == 2, f"上下错位连体双气泡应拆分为 2 个气泡，实际 {len(blocks)}"
+
+    # 2. 左右紧贴但中间有黑色气泡描边隔墙的两个气泡
+    img_gray = np.full((300, 300), 255, dtype=np.uint8)
+    img_gray[50:250, 148:153] = 20  # 黑色气泡描边隔墙
+    left_line = TextLine(pts=np.array([[110, 60], [140, 60], [140, 240], [110, 240]], dtype=np.int32))
+    right_line = TextLine(pts=np.array([[160, 60], [190, 60], [190, 240], [160, 240]], dtype=np.int32))
+    blocks_wall = merge_textlines([left_line, right_line], 300, 300, img_gray=img_gray)
+    assert len(blocks_wall) == 2, f"中间存在气泡黑边隔墙时不应合并，实际 {len(blocks_wall)}"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

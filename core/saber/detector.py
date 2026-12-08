@@ -294,7 +294,8 @@ class SaberDetector:
         
         # 7. Merge and Sort
         if merge_lines:
-            blocks = merge_textlines(textlines, im_w, im_h)
+            img_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            blocks = merge_textlines(textlines, im_w, im_h, img_gray=img_gray)
         else:
             blocks = [TextBlock(lines=[line]) for line in textlines]
             

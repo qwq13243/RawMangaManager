@@ -285,7 +285,7 @@ class DetailDialog(QDialog):
             self.update_cover_display()
             self.log("封面已更新")
 
-    def open_reader(self, cap):
+    def open_reader(self, cap, *, start_page=None, revert_to_reading=False):
         # [Fix] 解包 10 个参数
         cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num = cap
         
@@ -378,12 +378,24 @@ class DetailDialog(QDialog):
                 db.mark_chapter_downloaded(cap_id, raw_dir)
                 is_dl = 1
                 
-        # 更新阅读状态
-        db.update_chapter_read_status(cap_id, 1)
+        # 读取数据库最新阅读状态与上次退出页码
+        latest_view = db.get_chapter_by_id(cap_id)
+        latest_read_status = int(latest_view[8]) if latest_view is not None else int(read_status or 0)
+
+        if start_page is None:
+            if latest_read_status != 2:
+                start_page = db.get_chapter_last_read_page(cap_id)
+            else:
+                start_page = 0
+
+        # 状态同步：
+        # - 从下一话第一页回退到上一话最后一页（revert_to_reading=True）或未读（0）时，置为在读（1）
+        # - 已经标为已读（2）且是普通点开重温时，保留已读状态（不覆盖进度）
+        if revert_to_reading or latest_read_status == 0:
+            db.update_chapter_read_status(cap_id, 1)
+            latest_read_status = 1
         self.load_chapters()
         
-        # [修改] 传递 raw_dir 和 trans_dir 给阅读器，支持中键切换
-        # 如果 raw_dir 是旧结构（包含 Trans 子目录），阅读器加载时会自动过滤，或者我们在这里传好路径
         glossary = ""
         try:
             if 'glossary' in self.manga_info.keys():
@@ -391,12 +403,24 @@ class DetailDialog(QDialog):
         except Exception:      # noqa: BLE001
             glossary = ""
         self.reader = MangaReader(target_dir, parent=None, raw_path=raw_dir, trans_path=trans_dir,
-                                  chapter_title=f"{ch_str} - {orig_title}", glossary=glossary)
-        self.reader.finished_reading.connect(lambda: self.on_reading_finished(cap_id))
+                                  chapter_title=f"{ch_str} - {orig_title}", glossary=glossary,
+                                  start_page=start_page)
+        self.reader.page_changed.connect(lambda idx, cid=cap_id: self._on_reader_page_changed(cid, idx))
+        self.reader.finished_reading.connect(lambda cid=cap_id: self.on_reading_finished(cid))
+        self.reader.prev_chapter_requested.connect(lambda cid=cap_id: self.on_prev_chapter_requested(cid))
+        if latest_read_status != 2:
+            db.update_chapter_last_read_page(cap_id, self.reader.current_index)
         self.reader.show()
         
         self.reader.raise_()
         self.reader.activateWindow()
+
+    def _on_reader_page_changed(self, cap_id, page_index):
+        """非已读状态时实时记录当前阅读页码（含最后一页），退出再进可无缝接续。"""
+        view = db.get_chapter_by_id(cap_id)
+        if view is not None and int(view[8]) == 2:
+            return
+        db.update_chapter_last_read_page(cap_id, page_index)
 
     def on_chapter_double_click(self, item):
         cap = item.data(Qt.UserRole)
@@ -425,8 +449,9 @@ class DetailDialog(QDialog):
         self.load_chapters()
 
     def on_reading_finished(self, cap_id):
-        # 标绿，状态2
+        # 标绿，状态2，并清空断点页码
         db.update_chapter_read_status(cap_id, 2)
+        db.update_chapter_last_read_page(cap_id, 0)
         self.load_chapters()
         self.log("章节阅读完成。")
         
@@ -443,9 +468,33 @@ class DetailDialog(QDialog):
         if curr_idx > 0:
             next_cap = chapters[curr_idx - 1]
             self.log(f"自动跳转到下一话: {next_cap[1]}")
-            self.open_reader(next_cap)
+            self.open_reader(next_cap, start_page=0)
         else:
             self.log("已经是最新一话，没有下一话可阅读。")
+
+    def on_prev_chapter_requested(self, cap_id):
+        """在当前话第一页继续向前翻 → 回到上一话的最后一页，并同步更新两话的阅读状态。"""
+        chapters = db.get_chapters(self.manga_id)
+        curr_idx = -1
+        for i, cap in enumerate(chapters):
+            if cap[0] == cap_id:
+                curr_idx = i
+                break
+
+        # chapters 是 DESC 降序：上一话（更早一话）的索引是 curr_idx + 1
+        if curr_idx < 0 or curr_idx + 1 >= len(chapters):
+            self.log("已经是第一话，没有上一话可返回。")
+            return
+
+        # 当前话若是刚进来还停在第一页的“在读(1)”，退回上一话时同步恢复为“未读(0)”
+        curr_view = db.get_chapter_by_id(cap_id)
+        if curr_view is not None and int(curr_view[8]) == 1:
+            db.update_chapter_read_status(cap_id, 0)
+            db.update_chapter_last_read_page(cap_id, 0)
+
+        prev_cap = chapters[curr_idx + 1]
+        self.log(f"返回上一话最后一页: {prev_cap[1]}")
+        self.open_reader(prev_cap, start_page="last", revert_to_reading=True)
     
     def save_manga_info(self):
         new_zh = self.edit_zh.text().strip()
@@ -647,11 +696,56 @@ class DetailDialog(QDialog):
                 self.log("检查完成，但未获取到最新章节信息")
             self.load_chapters()
 
+    def _confirm_retranslate(self, already_translated_count: int, total_count: int) -> bool:
+        """选中的章节包含已翻译话数时，弹窗确认是否覆盖重翻（支持勾选“不再提示”）。"""
+        if already_translated_count <= 0:
+            return True
+        if db.get_setting("confirm_retranslate_chapter", "1") != "1":
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("确认重新翻译")
+        box.setIcon(QMessageBox.Question)
+        box.setText(
+            f"本次待处理的 {total_count} 个章节中，有 {already_translated_count} 章已经翻译过。\n"
+            "继续操作将覆盖并重新翻译这些章节，是否继续？"
+        )
+        btn_yes = box.addButton("重新翻译", QMessageBox.YesRole)
+        box.addButton("取消", QMessageBox.NoRole)
+        chk = QCheckBox("以后不再提示（可在「设置 → 常规设置」中重新开启）")
+        box.setCheckBox(chk)
+        box.exec()
+        if box.clickedButton() != btn_yes:
+            return False
+        if chk.isChecked():
+            db.set_setting("confirm_retranslate_chapter", "0")
+        return True
+
     def run_translator(self):
-        """从最新一话已完成翻译之后，按话数顺序启动机翻。"""
-        tasks = build_tasks(db.get_chapter_models(self.manga_id), TaskKind.TRANSLATE,
+        """启动机翻：若有选中/勾选章节则按选中处理（支持重翻确认）；否则从最新已翻之后续翻。"""
+        selected = self._selected_items()
+        if selected:
+            self.translate_selected()
+            return
+
+        all_models = db.get_chapter_models(self.manga_id)
+        tasks = build_tasks(all_models, TaskKind.TRANSLATE,
                             Scope.CATCHUP, context=self._task_context())
-        self.execute_translation(tasks)
+        if tasks:
+            self.execute_translation(tasks)
+            return
+
+        # 若所有已下载章节均已翻译，询问是否全部重新翻译
+        all_dl_tasks = build_tasks(all_models, TaskKind.TRANSLATE, Scope.SELECTED,
+                                   criteria=FilterCriteria(only_downloaded=True, only_untranslated=None),
+                                   context=self._task_context())
+        already_translated = sum(1 for t in all_dl_tasks if t.is_translated)
+        if already_translated > 0:
+            if not self._confirm_retranslate(already_translated, len(all_dl_tasks)):
+                self.log("已取消重新翻译。")
+                return
+            self.execute_translation(all_dl_tasks, force_retranslate_ids={t.chapter_id for t in all_dl_tasks if t.is_translated})
+            return
+        self.execute_translation([])
 
     def eventFilter(self, source, event):
         # 拦截 list_widget 的 KeyPress 事件
@@ -697,20 +791,22 @@ class DetailDialog(QDialog):
         super().keyPressEvent(event)
 
     def translate_selected(self):
-        """仅翻译打勾或框选的项目"""
-        tasks = build_tasks([db.get_chapter_by_id(item.data(Qt.UserRole)[0])
-                             for item in self._selected_items()
-                             if item.data(Qt.UserRole) is not None],
-                            TaskKind.TRANSLATE, Scope.SELECTED,
-                            criteria=FilterCriteria(only_downloaded=True, only_untranslated=True),
+        """翻译打勾或框选的项目：若包含已翻译章节，弹窗确认后覆盖重翻。"""
+        models = [db.get_chapter_by_id(item.data(Qt.UserRole)[0])
+                  for item in self._selected_items()
+                  if item.data(Qt.UserRole) is not None]
+        tasks = build_tasks(models, TaskKind.TRANSLATE, Scope.SELECTED,
+                            criteria=FilterCriteria(only_downloaded=True, only_untranslated=None),
                             context=self._task_context())
-        skipped_translated = sum(1 for item in self._selected_items()
-                                 if item.data(Qt.UserRole) is not None
-                                 and item.data(Qt.UserRole)[4] == 1
-                                 and item.data(Qt.UserRole)[7] == 1)
-        if skipped_translated:
-            self.log(f"已跳过 {skipped_translated} 章已翻译的章节")
-        self.execute_translation(tasks)
+        if not tasks:
+            self.execute_translation([])
+            return
+        retrans_ids = {t.chapter_id for t in tasks if t.is_translated}
+        if retrans_ids:
+            if not self._confirm_retranslate(len(retrans_ids), len(tasks)):
+                self.log("已取消重新翻译。")
+                return
+        self.execute_translation(tasks, force_retranslate_ids=retrans_ids)
 
     def on_chapter_translated(self, cap_id):
         self.load_chapters()
@@ -1077,7 +1173,7 @@ class DetailDialog(QDialog):
         self.btn_trans_sel.setEnabled(is_alive)
 
 
-    def execute_translation(self, tasks):
+    def execute_translation(self, tasks, *, force_retranslate_ids=None):
         if not tasks:
             self.log("没有找到已下载且待翻译的章节。")
             return
@@ -1098,6 +1194,11 @@ class DetailDialog(QDialog):
             glossary = self.manga_info['glossary'] or ""
         
         worker_tasks = to_translate_payloads(tasks, base_dir=full_path, glossary=glossary)
+        retrans_set = set(force_retranslate_ids or ())
+        if retrans_set:
+            for payload in worker_tasks:
+                if payload.get("cap_id") in retrans_set:
+                    payload["force_retranslate"] = True
 
         self.log(f"开始翻译任务，共计 {len(worker_tasks)} 个章节。")
         self.btn_cancel_trans.setEnabled(True)

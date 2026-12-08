@@ -785,7 +785,7 @@ def test_stop_all_tasks_is_fast_and_does_not_break_next_task():
         _cleanup()
 
 
-def test_translate_selected_skips_translated():
+def test_translate_selected_supports_force_retranslate_with_confirm():
     from core.task_guard import core_task_guard
     core_task_guard.force_release()
     ids, library = _prepare_db(manga_count=1, chapters=3)
@@ -800,7 +800,6 @@ def test_translate_selected_skips_translated():
             open(os.path.join(chapter_dir, "001.jpg"), "wb").write(b"x")
             db.mark_chapter_downloaded(cap[0], chapter_dir)
 
-        # 同样注意倒序：明确取第 1 话
         translated = next(c for c in chapters if c[1] == "Ch.1")
         trans_dir = os.path.join(library, "Manga 0", translated[2], f"Trans_{translated[2]}")
         os.makedirs(trans_dir, exist_ok=True)
@@ -815,7 +814,7 @@ def test_translate_selected_skips_translated():
                 item.setCheckState(Qt.Checked)
 
         captured = {}
-        import saber_api_client          # execute_translation 内部是局部 import，要改这个模块的属性
+        import saber_api_client
         _real_translation_worker = saber_api_client.TranslationWorker
 
         class _StubTranslation:
@@ -839,13 +838,23 @@ def test_translate_selected_skips_translated():
 
         saber_api_client.TranslationWorker = _StubTranslation
         try:
+            # 1) 用户取消重翻确认 → 不应启动翻译
+            dialog._confirm_retranslate = lambda already, total: False
+            dialog.translate_selected()
+            assert not captured, "取消重翻确认后不应启动翻译"
+
+            # 2) 用户确认重翻 → 全部 3 章入队，且仅已翻译的 Ch.1 带 force_retranslate=True
+            dialog._confirm_retranslate = lambda already, total: True
             dialog.translate_selected()
         finally:
             saber_api_client.TranslationWorker = _real_translation_worker
-        titles = [task["ch_title"] for task in captured.get("tasks", [])]
-        assert captured, "translate_selected 应该收集到任务"
-        assert "第1話" not in titles, "已翻译的章节不该重新翻译"
-        assert len(titles) == 2, f"应翻译剩下 2 章，实际 {titles}"
+        tasks = captured.get("tasks", [])
+        titles = [task["ch_title"] for task in tasks]
+        assert len(titles) == 3 and "第1話" in titles, f"确认重翻后应包含全部 3 章，实际 {titles}"
+        ch1_task = next(t for t in tasks if t["ch_title"] == "第1話")
+        ch2_task = next(t for t in tasks if t["ch_title"] == "第2話")
+        assert ch1_task.get("force_retranslate") is True
+        assert not ch2_task.get("force_retranslate")
     finally:
         _cleanup()
 
@@ -1218,9 +1227,127 @@ def test_settings_dialog_persists_detector_and_detect_size():
         assert db.get_setting("saber_glossary_model_name") == "sonar-pro"
         assert db.get_setting("saber_glossary_web_search") == "1"
         assert db.get_setting("saber_glossary_proxy") == "http://127.0.0.1:7890"
+        assert db.get_setting("confirm_retranslate_chapter") == "1"
+        dlg3 = SettingsDialog()
+        assert dlg3.cb_confirm_retranslate.isChecked() is True
+        dlg3.cb_confirm_retranslate.setChecked(False)
+        dlg3.save_settings()
+        dlg3.close()
+        assert db.get_setting("confirm_retranslate_chapter") == "0"
 
         from core.saber.translator import is_dedicated_glossary_search_enabled
         assert is_dedicated_glossary_search_enabled() is True
+    finally:
+        _cleanup()
+
+
+def test_reader_directions_and_external_translate_guard():
+    _prepare_db(manga_count=0, chapters=0)
+    try:
+        from PIL import Image
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+        from reader import MangaReader, _page_cache
+
+        tmp = tempfile.mkdtemp(prefix="rmm_reader_dir_")
+        raw_dir = os.path.join(tmp, "raw")
+        os.makedirs(raw_dir, exist_ok=True)
+        for name in ("001.jpg", "002.jpg", "003.jpg"):
+            Image.new("RGB", (60, 80), (255, 255, 255)).save(os.path.join(raw_dir, name))
+
+        reader = MangaReader(raw_dir, raw_path=raw_dir, chapter_title="T")
+        try:
+            # 默认 RTL（从右向左）：左键/← 下一页，右键/→ 上一页
+            assert reader.read_direction == "rtl" and reader.current_index == 0
+            reader._on_view_left_click()
+            assert reader.current_index == 1
+            reader.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Left, Qt.NoModifier))
+            assert reader.current_index == 2
+            reader.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier))
+            assert reader.current_index == 1
+
+            # 切换 LTR（从左向右）：右键/→ 下一页，左键/← 上一页
+            ltr_idx = reader.combo_direction.findData("ltr")
+            reader.combo_direction.setCurrentIndex(ltr_idx)
+            assert reader.read_direction == "ltr"
+            reader._on_view_right_click()
+            assert reader.current_index == 2
+            reader._on_view_left_click()
+            assert reader.current_index == 1
+
+            # 切换 vertical（向下翻阅）
+            v_idx = reader.combo_direction.findData("vertical")
+            reader.combo_direction.setCurrentIndex(v_idx)
+            assert reader.read_direction == "vertical"
+            assert len(reader._vertical_items) == 3
+
+            # 外部翻译占用时，阅读器单页重翻应被安全拦截
+            assert resource_locks.acquire(["translate"], owner="外部批量翻译")
+            try:
+                reader.retranslate_current_page()
+                assert reader._retrans_thread is None, "外部翻译占用时不得启动竞争 GPU 的重翻线程"
+            finally:
+                resource_locks.release(["translate"], owner="外部批量翻译")
+        finally:
+            reader.close()
+            _page_cache.clear()
+    finally:
+        _cleanup()
+
+
+def test_reader_persists_unread_last_page_and_prev_chapter_syncs_status():
+    _prepare_db(manga_count=1, chapters=2)
+    try:
+        from PIL import Image
+        from ui.dialogs import DetailDialog
+        from reader import _page_cache
+
+        db = get_db()
+        db.set_setting("reader_direction", "rtl")
+        manga_id = db.get_all_manga()[0][0]
+        chapters = db.get_chapters(manga_id)  # DESC: [Ch.2, Ch.1]
+        ch2, ch1 = chapters[0], chapters[1]
+        base = db.get_setting("base_dir")
+        for cap in (ch1, ch2):
+            cdir = os.path.join(base, "Manga 0", cap[2], cap[2])
+            os.makedirs(cdir, exist_ok=True)
+            for name in ("001.jpg", "002.jpg", "003.jpg"):
+                Image.new("RGB", (60, 80), (255, 255, 255)).save(os.path.join(cdir, name))
+            db.mark_chapter_downloaded(cap[0], cdir)
+
+        dialog = _isolate_dialog(DetailDialog(manga_id))
+        _app.processEvents()
+        try:
+            # 1) 打开第 1 话，翻到最后一页（索引 2）后直接关闭（未点下一话）
+            dialog.open_reader(db.get_chapter_by_id(ch1[0]))
+            assert dialog.reader.current_index == 0
+            dialog.reader.next_page()
+            dialog.reader.next_page()
+            assert dialog.reader.current_index == 2
+            dialog.reader.close()
+            assert int(db.get_chapter_by_id(ch1[0])[8]) == 1, "未点击进入下一话时应保持在读(1)，非已读(2)"
+            assert db.get_chapter_last_read_page(ch1[0]) == 2, "应记住最后一页位置"
+
+            # 2) 重新打开第 1 话，应回到上次退出的最后一页（索引 2）
+            dialog.open_reader(db.get_chapter_by_id(ch1[0]))
+            assert dialog.reader.current_index == 2, "退出再进应停留在上次退出的最后一页"
+
+            # 3) 从第 1 话最后一页点击下一页 → 第 1 话标为已读(2)，自动跳到第 2 话第 1 页
+            dialog.reader.next_page()
+            assert int(db.get_chapter_by_id(ch1[0])[8]) == 2
+            assert int(db.get_chapter_by_id(ch2[0])[8]) == 1
+            assert dialog.reader.current_index == 0
+
+            # 4) 在第 2 话第 1 页点击上一页 → 回到第 1 话最后一页，且状态同步回滚
+            dialog.reader.prev_page()
+            assert dialog.reader.current_index == 2, "退回上一话应停在上一话最后一页"
+            assert int(db.get_chapter_by_id(ch2[0])[8]) == 0, "刚进入即退回的第 2 话应恢复未读(0)"
+            assert int(db.get_chapter_by_id(ch1[0])[8]) == 1, "退回的上一话应同步恢复为在读(1)"
+        finally:
+            if getattr(dialog, "reader", None):
+                dialog.reader.close()
+            dialog.close()
+            _page_cache.clear()
     finally:
         _cleanup()
 
