@@ -200,6 +200,31 @@ def test_normalize_proxy_url():
     assert normalize_proxy_url("   ") == ""
 
 
+def test_extract_chapter_glossary_chunks_large_tankobon_without_truncating():
+    # 模拟 200 页单行本：前半段出现「太郎」，最后几页出现「花子」
+    pairs = [(f"太郎は{i}ページ目で走った", f"太郎在第{i}页跑了起来") for i in range(1, 22)]
+    pairs += [(f"花子は{i}ページ目で笑った", f"花子在第{i}页笑了") for i in range(180, 201)]
+
+    calls = []
+
+    def chunk_llm(_sys_p, user_p):
+        calls.append(user_p)
+        if "太郎" in user_p and "花子" not in user_p:
+            return '[{"src":"太郎","dst":"太郎","type":"person","note":"男"}]'
+        if "花子" in user_p:
+            # 验证第一段抽到的太郎已经滚动进入第二段的已有术语表
+            assert "太郎 → 太郎" in user_p
+            return '[{"src":"太郎","dst":"太郎","type":"person","note":"男"},{"src":"花子","dst":"花子","type":"person","note":"女"}]'
+        return "[]"
+
+    merged, stats = extract_chapter_glossary_incremental(
+        pairs, GlossaryStore(), llm_call=chunk_llm, max_pairs=20, max_chars_per_chunk=600
+    )
+    assert len(calls) >= 2, f"长卷应分段发送多次请求，实际 {len(calls)} 次"
+    assert [(e.src, e.dst) for e in merged.entries] == [("太郎", "太郎"), ("花子", "花子")]
+    assert stats["added"] == ["太郎 → 太郎", "花子 → 花子"]
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

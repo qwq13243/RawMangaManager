@@ -1003,16 +1003,44 @@ def _is_valid_auto_term(src: str, dst: str, kind: str, chapter_jp_norm: str) -> 
     return True
 
 
+def _split_dialogue_chunks(
+    pairs: Sequence[Tuple[str, str]],
+    max_pairs_per_chunk: int = 160,
+    max_chars_per_chunk: int = 5500,
+) -> List[List[Tuple[str, str]]]:
+    """按对话条数与字符预算分段，避免 200 页单行本截断漏提或超过中小模型上下文窗口。"""
+    chunks: List[List[Tuple[str, str]]] = []
+    cur: List[Tuple[str, str]] = []
+    cur_chars = 0
+    for s, d in pairs:
+        line_len = len(s) + len(d) + 4
+        if cur and (len(cur) >= max_pairs_per_chunk or cur_chars + line_len > max_chars_per_chunk):
+            chunks.append(cur)
+            cur = []
+            cur_chars = 0
+        cur.append((s, d))
+        cur_chars += line_len
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def extract_chapter_glossary_incremental(
     dialogue_pairs: Sequence[Tuple[str, str]],
     existing: Any,
     *,
     llm_call: Callable[[str, str], str],
-    max_pairs: int = 120,
+    max_pairs: int = 160,
+    max_chars_per_chunk: int = 5500,
     max_new_per_chapter: int = 5,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[GlossaryStore, Dict[str, List[str]]]:
-    """根据本话实际翻译过的 (OCR原文, 译文) 严格增量抽取新出现的人名与核心专名（宁缺毋滥）。"""
-    existing_store = parse_glossary(existing)
+    """根据本话/整卷实际翻译过的 (OCR原文, 译文) 严格增量抽取新出现的人名与核心专名（宁缺毋滥）。
+
+    普通单话（≤160 气泡 / 5500 字）仅发 1 次请求；200 页整卷单行本自动分段滚动提取，
+    前一段新抽出的人名立即并入下一段的「已有术语表」，既不截断后半卷，也不爆小模型上下文。
+    """
+    current_store = parse_glossary(existing)
     clean_pairs = []
     for src, dst in dialogue_pairs or ():
         s = str(src or "").strip()
@@ -1020,26 +1048,10 @@ def extract_chapter_glossary_incremental(
         if len(s) >= 2 and d and not d.startswith("【翻译失败】") and s != d:
             clean_pairs.append((s, d))
     if len(clean_pairs) < 2:
-        return existing_store, {"added": [], "calibrated": [], "skipped": []}
-
-    existing_lines = [
-        f"- {e.src} → {e.dst}" for e in existing_store.entries if e.src or e.dst
-    ]
-    existing_block = "\n".join(existing_lines) if existing_lines else "（暂无）"
-
-    dialogue_lines = []
-    total_chars = 0
-    for s, d in clean_pairs[:max_pairs]:
-        line = f"{s} | {d}"
-        if total_chars + len(line) > 3600:
-            break
-        dialogue_lines.append(line)
-        total_chars += len(line)
-
-    chapter_jp_norm = _norm_key("".join(s for s, _d in clean_pairs[:max_pairs]))
+        return current_store, {"added": [], "calibrated": [], "skipped": []}
 
     system_prompt = (
-        "你是极度克制的漫画人名与核心专名提取助手。请遵循「宁缺毋滥」原则，从本话对话中**只提取真正需要跨话统一译法的词**：\n"
+        "你是极度克制的漫画人名与核心专名提取助手。请遵循「宁缺毋滥」原则，从本段对话中**只提取真正需要跨话统一译法的词**：\n"
         "【允许提取】\n"
         "1. `person`（最优先）：新登场的人物姓名、姓氏或固定昵称（如 日下ハナ → 日下花、黒戸 → 黑户）；\n"
         "2. `proper_noun`（极少）：仅限反复出现且易译错的作品专属虚构专名（如虚构学校全称、独特招式/组织名）。\n"
@@ -1048,27 +1060,49 @@ def extract_chapter_glossary_incremental(
         "- 任何吐槽/临时组合词或普通身份称谓（如「嫁担当」「先生」「先輩」「委員長」「理事長」「お母さん」）；\n"
         "- 「已有术语表」里已出现的词条，以及日文和中文完全同形的普通汉字词。\n"
         "【输出格式】\n"
-        "- `src` 必须是本话日文原文里真实出现的精确片段；`note` 限 12 字以内，仅写从本话能明确看出的性别或简短称呼关系，不确定就留空；\n"
-        "- 只输出 JSON 数组：[{\"src\":\"...\",\"dst\":\"...\",\"type\":\"person\",\"note\":\"...\"}]；本话没有新人物或核心专名就直接输出 []。"
+        "- `src` 必须是本段日文原文里真实出现的精确片段；`note` 限 12 字以内，仅写从本段能明确看出的性别或简短称呼关系，不确定就留空；\n"
+        "- 只输出 JSON 数组：[{\"src\":\"...\",\"dst\":\"...\",\"type\":\"person\",\"note\":\"...\"}]；没有新人物或核心专名就直接输出 []。"
     )
-    user_prompt = (
-        f"【已有术语表】\n{existing_block}\n\n"
-        f"【本话对话（日文 | 中文）】\n" + "\n".join(dialogue_lines)
-    )
-    raw = llm_call(system_prompt, user_prompt)
-    candidates: List[Tuple[int, GlossaryEntry]] = []
-    for item in _parse_json_array_from_llm(raw):
-        src = str(item.get("src") or "").strip()
-        dst = str(item.get("dst") or "").strip()
-        note = str(item.get("note") or "").strip()[:24]
-        kind = str(item.get("type") or "proper_noun").strip().lower()
-        if kind not in ("person", "proper_noun"):
-            kind = "proper_noun"
-        if not _is_valid_auto_term(src, dst, kind, chapter_jp_norm):
-            continue
-        priority = 0 if kind == "person" else 1
-        candidates.append((priority, GlossaryEntry(src=src, dst=dst, note=note, source="auto")))
 
-    candidates.sort(key=lambda pair: pair[0])
-    incoming = [entry for _prio, entry in candidates[:max_new_per_chapter]]
-    return merge_glossary_entries(existing_store, incoming, mode="auto_append")
+    chunks = _split_dialogue_chunks(
+        clean_pairs,
+        max_pairs_per_chunk=max(10, int(max_pairs or 160)),
+        max_chars_per_chunk=max(500, int(max_chars_per_chunk or 5500)),
+    )
+    total_stats: Dict[str, List[str]] = {"added": [], "calibrated": [], "skipped": []}
+
+    for chunk in chunks:
+        if cancel_check and cancel_check():
+            break
+        existing_lines = [
+            f"- {e.src} → {e.dst}" for e in current_store.entries if e.src or e.dst
+        ]
+        existing_block = "\n".join(existing_lines[-100:]) if existing_lines else "（暂无）"
+        dialogue_lines = [f"{s} | {d}" for s, d in chunk]
+        chunk_jp_norm = _norm_key("".join(s for s, _d in chunk))
+
+        user_prompt = (
+            f"【已有术语表】\n{existing_block}\n\n"
+            f"【本段对话（日文 | 中文）】\n" + "\n".join(dialogue_lines)
+        )
+        raw = llm_call(system_prompt, user_prompt)
+        candidates: List[Tuple[int, GlossaryEntry]] = []
+        for item in _parse_json_array_from_llm(raw):
+            src = str(item.get("src") or "").strip()
+            dst = str(item.get("dst") or "").strip()
+            note = str(item.get("note") or "").strip()[:24]
+            kind = str(item.get("type") or "proper_noun").strip().lower()
+            if kind not in ("person", "proper_noun"):
+                kind = "proper_noun"
+            if not _is_valid_auto_term(src, dst, kind, chunk_jp_norm):
+                continue
+            priority = 0 if kind == "person" else 1
+            candidates.append((priority, GlossaryEntry(src=src, dst=dst, note=note, source="auto")))
+
+        candidates.sort(key=lambda pair: pair[0])
+        incoming = [entry for _prio, entry in candidates[:max_new_per_chapter]]
+        current_store, chunk_stats = merge_glossary_entries(current_store, incoming, mode="auto_append")
+        for k in ("added", "calibrated", "skipped"):
+            total_stats[k].extend(chunk_stats.get(k) or [])
+
+    return current_store, total_stats

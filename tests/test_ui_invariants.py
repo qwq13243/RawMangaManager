@@ -1397,15 +1397,28 @@ def test_reader_resolves_retranslate_paths_for_raw_and_trans():
         os.makedirs(raw_dir, exist_ok=True)
         os.makedirs(trans_dir, exist_ok=True)
         raw_p = os.path.join(raw_dir, "001.jpg")
+        raw_p2 = os.path.join(raw_dir, "002.jpg")
         trans_p = os.path.join(trans_dir, "001.jpg")
+        trans_p2 = os.path.join(trans_dir, "002.jpg")
         Image.new("RGB", (40, 40), (255, 255, 255)).save(raw_p)
+        Image.new("RGB", (40, 40), (255, 255, 255)).save(raw_p2)
         Image.new("RGB", (40, 40), (240, 240, 240)).save(trans_p)
+        Image.new("RGB", (40, 40), (240, 240, 240)).save(trans_p2)
 
         reader = MangaReader(trans_dir, raw_path=raw_dir, trans_path=trans_dir, chapter_title="T")
         try:
             src, dst = reader._resolve_current_retranslate_paths()
             assert os.path.normpath(src) == os.path.normpath(raw_p)
             assert os.path.normpath(dst) == os.path.normpath(trans_p)
+
+            # 拼页模式：应同时解析出当前拼在一起的两页
+            reader.merge_with_next()
+            targets = reader._resolve_visible_retranslate_targets()
+            assert [(os.path.normpath(s), os.path.normpath(d)) for s, d in targets] == [
+                (os.path.normpath(raw_p), os.path.normpath(trans_p)),
+                (os.path.normpath(raw_p2), os.path.normpath(trans_p2)),
+            ], f"拼页重翻目标异常: {targets}"
+            reader.cancel_merge()
 
             reader.toggle_mode()
             assert reader.current_mode == "raw"

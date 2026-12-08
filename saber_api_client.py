@@ -279,6 +279,7 @@ class TranslationWorker(JobThread):
                                     chapter_dialogue_pairs,
                                     glossary,
                                     llm_call=run_glossary_llm_call,
+                                    cancel_check=lambda: ctx.cancelled,
                                 )
                                 added = g_stats.get("added") or []
                                 if added:

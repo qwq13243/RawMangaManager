@@ -20,42 +20,57 @@ _VERTICAL_GAP = 8
 
 
 class _SinglePageRetranslateThread(QThread):
-    """阅读器后台单页重翻线程：持有全局翻译互斥锁，完成后更新页状态清单并通知刷新。"""
+    """阅读器后台单页/拼页双页重翻线程：持有全局翻译互斥锁，复用单个管线逐页覆盖并刷新。"""
 
-    done_signal = Signal(bool, str, int)   # ok, dst_path, failed_bubbles
+    progress_signal = Signal(int, int)     # done_index(1-based), total
+    done_signal = Signal(bool, str, int, int)   # ok, last_dst_path, failed_bubbles, pages_ok
 
-    def __init__(self, src_path: str, dst_path: str, glossary: str = "",
+    def __init__(self, targets, glossary: str = "",
                  lock_keys=None, parent=None):
         super().__init__(parent)
-        self.src_path = src_path
-        self.dst_path = dst_path
+        # 兼容单页 (src, dst) 元组或 [(src, dst), ...] 列表
+        if isinstance(targets, tuple) and len(targets) == 2 and isinstance(targets[0], str):
+            self.targets = [targets]
+        else:
+            self.targets = list(targets or [])
         self.glossary = glossary or ""
         self.lock_keys = list(lock_keys or [])
 
     def run(self):
-        stats = {}
+        last_dst = self.targets[-1][1] if self.targets else ""
+        total_failed_bubbles = 0
+        pages_ok = 0
         try:
-            os.makedirs(os.path.dirname(self.dst_path), exist_ok=True)
             from core.saber.pipeline import SaberPipeline
-            pipeline = SaberPipeline()
-            ok = pipeline.process_image(self.src_path, self.dst_path,
-                                        glossary=self.glossary, stats=stats)
-            failed_bubbles = int(stats.get("failed_bubbles") or 0)
-            state_path = os.path.join(os.path.dirname(self.dst_path), STATE_FILE_NAME)
-            states = load_page_states(state_path) or {}
-            img_name = os.path.basename(self.dst_path)
-            status = "ok" if (ok and failed_bubbles == 0 and os.path.isfile(self.dst_path)) else (
-                "partial" if ok else "failed")
             import time as _time
-            states[img_name] = {
-                "status": status, "attempts": 1,
-                "failed_bubbles": failed_bubbles, "updated": _time.time(),
-            }
-            save_page_states(state_path, states)
-            self.done_signal.emit(bool(ok and os.path.isfile(self.dst_path)), self.dst_path, failed_bubbles)
+
+            pipeline = SaberPipeline()
+            total = len(self.targets)
+            for idx, (src_path, dst_path) in enumerate(self.targets, 1):
+                self.progress_signal.emit(idx, total)
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                stats = {}
+                ok = pipeline.process_image(src_path, dst_path,
+                                            glossary=self.glossary, stats=stats)
+                failed_bubbles = int(stats.get("failed_bubbles") or 0)
+                total_failed_bubbles += failed_bubbles
+                state_path = os.path.join(os.path.dirname(dst_path), STATE_FILE_NAME)
+                states = load_page_states(state_path) or {}
+                img_name = os.path.basename(dst_path)
+                file_ok = bool(ok and os.path.isfile(dst_path))
+                status = "ok" if (file_ok and failed_bubbles == 0) else ("partial" if ok else "failed")
+                states[img_name] = {
+                    "status": status, "attempts": 1,
+                    "failed_bubbles": failed_bubbles, "updated": _time.time(),
+                }
+                save_page_states(state_path, states)
+                if file_ok:
+                    pages_ok += 1
+                    last_dst = dst_path
+            self.done_signal.emit(pages_ok > 0, last_dst, total_failed_bubbles, pages_ok)
         except Exception as err:      # noqa: BLE001
-            logger.error("单页重翻失败: %s", err, exc_info=True)
-            self.done_signal.emit(False, self.dst_path, -1)
+            logger.error("单页/双页重翻失败: %s", err, exc_info=True)
+            self.done_signal.emit(False, last_dst, -1, pages_ok)
         finally:
             if self.lock_keys:
                 resource_locks.release(self.lock_keys, owner=_RETRANS_LOCK_OWNER)
@@ -468,11 +483,11 @@ class MangaReader(QWidget):
         self.update_page_combo()
         self.load_image()
 
-    def _resolve_current_retranslate_paths(self):
-        """解析当前显示页对应的 (生肉原图路径, 熟肉目标路径)。"""
-        if not (0 <= self.current_index < len(self.images)) or not self.raw_path:
+    def _resolve_retranslate_paths_for_index(self, index: int):
+        """解析指定页索引对应的 (生肉原图路径, 熟肉目标路径)。"""
+        if not (0 <= index < len(self.images)) or not self.raw_path:
             return None, None
-        current_file = self.images[self.current_index]
+        current_file = self.images[index]
         img_name = os.path.basename(current_file)
         if self.current_mode == "raw":
             src_path = current_file
@@ -496,6 +511,26 @@ class MangaReader(QWidget):
             self.trans_path = trans_dir
         return src_path, os.path.join(trans_dir, os.path.basename(src_path))
 
+    def _resolve_current_retranslate_paths(self):
+        """解析当前显示页对应的 (生肉原图路径, 熟肉目标路径)。"""
+        return self._resolve_retranslate_paths_for_index(self.current_index)
+
+    def _resolve_visible_retranslate_targets(self):
+        """解析当前屏幕上可见页面列表：普通模式 1 页，拼页模式返回当前拼在一起的两页（按页码顺序）。"""
+        indices = [self.current_index]
+        if self.merge_mode == "spread" and self.read_direction != "vertical":
+            other = self.current_index + self.merge_offset
+            if 0 <= other < len(self.images) and other != self.current_index:
+                indices = sorted([self.current_index, other])
+        targets = []
+        seen = set()
+        for idx in indices:
+            src, dst = self._resolve_retranslate_paths_for_index(idx)
+            if src and dst and src not in seen:
+                targets.append((src, dst))
+                seen.add(src)
+        return targets
+
     def _active_external_translate_owner(self) -> str:
         """检查外部是否有翻译任务正在运行（防止 GPU 并发冲突与文件互相覆盖）。"""
         owner = resource_locks.owner("translate")
@@ -507,7 +542,7 @@ class MangaReader(QWidget):
         return ""
 
     def retranslate_current_page(self):
-        """后台重新翻译当前页并在完成后立刻刷新显示（与外部翻译任务互斥）。"""
+        """后台重新翻译当前页（拼页模式下逐页重翻当前两页）并在完成后立刻刷新显示。"""
         if self._retrans_thread is not None and self._retrans_thread.isRunning():
             return
         busy = self._active_external_translate_owner()
@@ -519,8 +554,8 @@ class MangaReader(QWidget):
             )
             return
 
-        src_path, dst_path = self._resolve_current_retranslate_paths()
-        if not src_path or not dst_path:
+        targets = self._resolve_visible_retranslate_targets()
+        if not targets:
             QMessageBox.warning(self, "提示", "找不到当前页对应的生肉原图，无法重翻。")
             return
 
@@ -534,15 +569,20 @@ class MangaReader(QWidget):
             return
 
         self.btn_retranslate.setEnabled(False)
-        self.btn_retranslate.setText("⏳ 重翻中...")
+        self.btn_retranslate.setText(f"⏳ 重翻中 (1/{len(targets)})..." if len(targets) > 1 else "⏳ 重翻中...")
         thread = _SinglePageRetranslateThread(
-            src_path, dst_path, glossary=self.glossary, lock_keys=lock_keys, parent=self
+            targets, glossary=self.glossary, lock_keys=lock_keys, parent=self
         )
+        thread.progress_signal.connect(self._on_retranslate_progress)
         thread.done_signal.connect(self._on_retranslate_done)
         self._retrans_thread = thread
         thread.start()
 
-    def _on_retranslate_done(self, ok: bool, dst_path: str, failed_bubbles: int):
+    def _on_retranslate_progress(self, current: int, total: int):
+        if total > 1:
+            self.btn_retranslate.setText(f"⏳ 重翻中 ({current}/{total})...")
+
+    def _on_retranslate_done(self, ok: bool, dst_path: str, failed_bubbles: int, pages_ok: int = 1):
         self.btn_retranslate.setEnabled(True)
         self.btn_retranslate.setText("🔄 重翻当前页")
         if not ok:
@@ -562,10 +602,11 @@ class MangaReader(QWidget):
                 self.lbl_mode.setText("当前: 熟肉")
                 self.update_page_combo()
         self.load_image()
+        page_note = f"已重翻 {pages_ok} 页" if pages_ok > 1 else "已重翻"
         if failed_bubbles > 0:
-            self.lbl_mode.setText(f"当前: 熟肉（有 {failed_bubbles} 个气泡未翻出）")
+            self.lbl_mode.setText(f"当前: 熟肉（{page_note}，有 {failed_bubbles} 个气泡未翻出）")
         else:
-            self.lbl_mode.setText("当前: 熟肉（已重翻）")
+            self.lbl_mode.setText(f"当前: 熟肉（{page_note}）")
 
     def merge_with_prev(self):
         if len(self.images) <= 1 or self.read_direction == "vertical":
