@@ -7,6 +7,7 @@ from pathlib import Path
 
 logger = logging.getLogger("manga.translation_state")
 STATE_FILE_NAME = ".translate_state.json"
+DIALOGUE_CACHE_FILE_NAME = ".dialogue_cache.json"
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif")
 
 
@@ -43,3 +44,27 @@ def save_page_states(path, states):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def load_dialogue_cache(path):
+    """读取章节内已翻译页的台词对缓存（供断点续翻完成后完整汇总术语表）。"""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        logger.debug("台词缓存文件无法读取：%s", path, exc_info=True)
+        return {}
+
+
+def save_dialogue_cache(path, cache):
+    save_page_states(path, cache)
+
+
+def remove_dialogue_cache(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass

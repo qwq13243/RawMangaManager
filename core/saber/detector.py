@@ -132,6 +132,7 @@ class RtdetrDetector:
             if (x2 - x1) < 6 or (y2 - y1) < 6:
                 continue
             candidates.append(((x1, y1, x2, y2), float(score_t.item()), label_name))
+        del inputs, outputs, target_sizes, result
 
         kept = _nms_boxes(candidates, iou_thresh=RTDETR_NMS_IOU)
         blocks = []

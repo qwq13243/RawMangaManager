@@ -4,7 +4,16 @@ import logging
 import re
 import time
 
-from app.services.translation_state import STATE_FILE_NAME, iter_raw_images, load_page_states, save_page_states
+from app.services.translation_state import (
+    DIALOGUE_CACHE_FILE_NAME,
+    STATE_FILE_NAME,
+    iter_raw_images,
+    load_dialogue_cache,
+    load_page_states,
+    remove_dialogue_cache,
+    save_dialogue_cache,
+    save_page_states,
+)
 from core.tasks import JobKind, JobResult, JobSpec, JobThread, task_center
 
 # 注意：core.saber.pipeline 会连带加载 torch / transformers / manga_ocr（约 9 秒），
@@ -93,13 +102,26 @@ class TranslationWorker(JobThread):
             trans_dir = os.path.join(output_root, f"Trans_{ch_title}")
             os.makedirs(trans_dir, exist_ok=True)
             state_path = os.path.join(trans_dir, STATE_FILE_NAME)
+            dialogue_cache_path = os.path.join(trans_dir, DIALOGUE_CACHE_FILE_NAME)
             previous_states = None if force_retranslate else load_page_states(state_path)
             state_exists = previous_states is not None
-            _page_states = previous_states or {}
-            failed_before = sum(1 for item in _page_states.values()
-                                if isinstance(item, dict) and item.get("status") != "ok")
+            _page_states = dict(previous_states or {})
+            _dialogue_cache = {} if force_retranslate else load_dialogue_cache(dialogue_cache_path)
+            failed_before = sum(
+                1 for item in _page_states.values()
+                if isinstance(item, dict) and item.get("status") in ("partial", "failed")
+            )
             if force_retranslate:
                 self.log_signal.emit(f"强制重新翻译模式：{ch_title} 将覆盖已有译图并全部重翻")
+                # 立刻清空磁盘页状态与数据库已翻译标记，确保即使中途停止（哪怕 0 页或 30 页），
+                # 下次继续翻译时也会从断点页续翻，绝不会再次误触发“全部重翻”回到第 1 页。
+                save_page_states(state_path, _page_states)
+                remove_dialogue_cache(dialogue_cache_path)
+                try:
+                    from core.database import db as _db
+                    _db.repos.chapters.set_media_state(cap_id, translated=0, translated_pages=0)
+                except Exception:      # noqa: BLE001
+                    logger.debug("重置重翻章节数据库状态失败", exc_info=True)
             elif failed_before:
                 self.log_signal.emit(f"检测到 {failed_before} 页上次未成功，将自动重试")
 
@@ -169,13 +191,18 @@ class TranslationWorker(JobThread):
                             page_status = "ok"
                             page_state.update({"status": "ok", "attempts": attempt,
                                                "failed_bubbles": 0, "updated": time.time()})
+                            _page_states[img_name] = page_state
                             if stats.get("dialogue_pairs"):
+                                pairs_list = [[str(jp), str(zh)] for jp, zh in stats["dialogue_pairs"]]
                                 chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
+                                _dialogue_cache[img_name] = pairs_list
+                                save_dialogue_cache(dialogue_cache_path, _dialogue_cache)
                             self.log_signal.emit(f"  - 完成: {img_name}")
                             break
                         page_status = "partial" if success else "failed"
                         page_state.update({"status": page_status, "attempts": attempt,
                                            "failed_bubbles": failed_bubbles, "updated": time.time()})
+                        _page_states[img_name] = page_state
                         if failed_bubbles:
                             last_error = f"{failed_bubbles} 个气泡未翻译成功"
                         if attempt < attempts:
@@ -197,10 +224,15 @@ class TranslationWorker(JobThread):
                     if not force_retranslate and os.path.exists(dst_path) and status == "ok":
                         ok_pages += 1
                         continue
-                    if not force_retranslate and os.path.exists(dst_path):
+                    if not force_retranslate and os.path.exists(dst_path) and status in ("partial", "failed"):
                         self.log_signal.emit(f"  - [{img_idx+1}/{total_imgs}] 上次未成功，重试: {img_name}")
-                    _page_states[img_name] = page_state
                     pending_pages.append((img_idx + 1, src_path, dst_path, img_name, page_state))
+
+                if not force_retranslate and ok_pages > 0 and pending_pages and not ctx.cancelled:
+                    self.log_signal.emit(
+                        f"  - 断点续翻：跳过已完成 {ok_pages}/{total_imgs} 页，"
+                        f"从第 {pending_pages[0][0]} 页 ({pending_pages[0][3]}) 继续..."
+                    )
 
                 if low_rpm_mode and len(pending_pages) > 1 and hasattr(self.pipeline, "process_chapter_batch"):
                     index_map = {src: (disp, dst, name, state)
@@ -224,21 +256,27 @@ class TranslationWorker(JobThread):
                                 last_error = ""
                                 page_state.update({"status": "ok", "attempts": 1,
                                                    "failed_bubbles": 0, "updated": time.time()})
+                                _page_states[img_name] = page_state
                                 if (stats or {}).get("dialogue_pairs"):
+                                    pairs_list = [[str(jp), str(zh)] for jp, zh in stats["dialogue_pairs"]]
                                     chapter_dialogue_pairs.extend(stats["dialogue_pairs"])
+                                    _dialogue_cache[img_name] = pairs_list
+                                    save_dialogue_cache(dialogue_cache_path, _dialogue_cache)
                                 self.log_signal.emit(f"  - [{disp}/{total_imgs}] 完成: {img_name}")
                             else:
                                 page_status = "partial" if success else "failed"
                                 last_error = f"{failed_bubbles} 个气泡未翻译成功" if failed_bubbles else "处理失败"
                                 page_state.update({"status": page_status, "attempts": 1,
                                                    "failed_bubbles": failed_bubbles, "updated": time.time()})
+                                _page_states[img_name] = page_state
                                 if int(page_retries) > 0 and not ctx.cancelled:
                                     self.log_signal.emit(f"  - [{disp}/{total_imgs}] {img_name} 未通过（{last_error}），单页重试...")
                                     page_status, attempt, last_error = _retry_single_page(
                                         disp, src_path, dst_path, img_name, page_state, start_attempt=2)
                                 else:
                                     attempt = 1
-                            save_page_states(state_path, _page_states)
+                            if not ctx.cancelled:
+                                save_page_states(state_path, _page_states)
                             if ctx.cancelled:
                                 break
                             if page_status == "ok":
@@ -262,7 +300,8 @@ class TranslationWorker(JobThread):
                             break
                         page_status, attempt, last_error = _retry_single_page(
                             disp, src_path, dst_path, img_name, page_state, start_attempt=1)
-                        save_page_states(state_path, _page_states)
+                        if not ctx.cancelled:
+                            save_page_states(state_path, _page_states)
                         if page_idx % 6 == 0:
                             release_gpu_memory()
                         if ctx.cancelled:
@@ -279,15 +318,24 @@ class TranslationWorker(JobThread):
                             self.log_signal.emit(
                                 f"  - 失败: {img_name}（已重试 {attempt} 次，{last_error or '未知原因'}）")
 
+                # 无论完成还是中途取消，都把当前真实进度（磁盘状态 + 数据库页数/已翻译标志）保持一致，
+                # 避免取消后数据库仍残留旧的 is_translated=1 导致下次继续翻译又误重头开始。
+                if total_imgs > 0:
+                    if _page_states or force_retranslate:
+                        save_page_states(state_path, _page_states)
+                    from core.database import db
+                    completed = (not ctx.cancelled) and (ok_pages == total_imgs)
+                    db.repos.chapters.set_media_state(
+                        cap_id,
+                        translated=int(completed),
+                        translated_pages=ok_pages,
+                        total=total_imgs,
+                    )
+
                 if not ctx.cancelled:
                     if total_imgs == 0:
                         self.log_signal.emit(f"跳过：{ch_title} 目录里没有找到图片")
                     else:
-                        if _page_states:
-                            save_page_states(state_path, _page_states)
-                        from core.database import db
-                        db.repos.chapters.set_media_state(
-                            cap_id, translated=int(ok_pages == total_imgs), translated_pages=ok_pages)
                         if ok_pages == total_imgs:
                             self.chapter_finished.emit(cap_id)
                         else:
@@ -295,8 +343,20 @@ class TranslationWorker(JobThread):
                                 f"本章未完成：成功 {ok_pages}/{total_imgs} 页，"
                                 f"部分成功 {partial_pages} 页，失败 {hard_failed} 页，后续会重试")
 
+                        # 合并本话（含之前断点续翻累积）的全部有效台词对，确保跨中断续翻也不丢术语
+                        merged_dialogue_pairs = []
+                        if _dialogue_cache:
+                            for src_path in images:
+                                items = _dialogue_cache.get(os.path.basename(src_path))
+                                if isinstance(items, list):
+                                    for pair in items:
+                                        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                                            merged_dialogue_pairs.append((str(pair[0]), str(pair[1])))
+                        if not merged_dialogue_pairs:
+                            merged_dialogue_pairs = list(chapter_dialogue_pairs)
+
                         # 每话翻完静默增量提取新专名（仅基于本话真实 OCR 原文，不联网、不覆盖已有条目）
-                        if (manga_id and chapter_dialogue_pairs
+                        if (manga_id and merged_dialogue_pairs
                                 and bool(getattr(saber_config, "auto_glossary", True))
                                 and not ctx.cancelled):
                             try:
@@ -304,8 +364,11 @@ class TranslationWorker(JobThread):
                                     extract_chapter_glossary_incremental, serialize_glossary,
                                 )
                                 from core.saber.translator import run_glossary_llm_call
+                                self.log_signal.emit(
+                                    f"  - 正在提取本话术语表（共 {len(merged_dialogue_pairs)} 条台词）..."
+                                )
                                 merged_store, g_stats = extract_chapter_glossary_incremental(
-                                    chapter_dialogue_pairs,
+                                    merged_dialogue_pairs,
                                     glossary,
                                     llm_call=lambda sp, up: run_glossary_llm_call(
                                         sp, up, cancel_check=lambda: ctx.cancelled
@@ -319,6 +382,13 @@ class TranslationWorker(JobThread):
                                     self.log_signal.emit(f"  - 术语表静默追加 {len(added)} 条新词: {preview}")
                             except Exception as g_err:      # noqa: BLE001
                                 logger.warning("章节术语自动追加失败（不影响成图）: %s", g_err)
+
+                        if ok_pages == total_imgs:
+                            remove_dialogue_cache(dialogue_cache_path)
+                elif total_imgs > 0:
+                    self.log_signal.emit(
+                        f"已停止：{ch_title} 已保存进度 {ok_pages}/{total_imgs} 页，下次将继续从断点处翻译"
+                    )
                     
             except Exception as e:
                 logger.error(f"Chapter failed {ch_title}: {e}", exc_info=True)

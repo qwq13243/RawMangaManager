@@ -856,9 +856,12 @@ def lookup_web_glossary(
     llm_call: Optional[Callable[[str, str], str]] = None,
     dedicated_search_llm: bool = False,
     proxy: Optional[str] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """详情页主动触发的联网查译名：Bangumi 优先 + 维基补充 +（可选）术语专用搜索 API 检索与校准。"""
     existing_store = parse_glossary(existing)
+    if cancel_check and cancel_check():
+        return {"store": existing_store, "chosen": None, "candidates": [], "sources_used": [], "errors": [], "stats": {}}
     queries = [q for q in (title_jp, title_zh, title_romaji) if q and q.strip()]
     errors: List[str] = []
     proxies = _resolve_proxies(proxy)
@@ -891,12 +894,16 @@ def lookup_web_glossary(
 
     web_entries: List[GlossaryEntry] = []
     sources_used: List[str] = []
+    if cancel_check and cancel_check():
+        return {"store": existing_store, "chosen": chosen, "candidates": candidates, "sources_used": sources_used, "errors": errors, "stats": {}}
     if chosen and chosen.get("id"):
         bgm_entries = fetch_bangumi_glossary(int(chosen["id"]), errors=errors, proxy=proxy)
         if bgm_entries:
             web_entries.extend(bgm_entries)
             sources_used.append(f"Bangumi（{chosen['name_cn'] or chosen['name']}）")
 
+    if cancel_check and cancel_check():
+        return {"store": existing_store, "chosen": chosen, "candidates": candidates, "sources_used": sources_used, "errors": errors, "stats": {}}
     # 仅在 Bangumi 没查到角色，或存在待校准的 auto 条目时，补充查中文维基
     auto_pending = [e for e in existing_store.entries if e.source == "auto"]
     already_locked = [e for e in existing_store.entries if e.source in ("manual", "web")]
@@ -920,7 +927,7 @@ def lookup_web_glossary(
     if wiki_excerpt:
         web_context_parts.append(f"中文维基条目（{wiki_title}）：\n{wiki_excerpt}")
 
-    if llm_call is not None:
+    if llm_call is not None and not (cancel_check and cancel_check()):
         if dedicated_search_llm:
             # 用户启用了专门的联网搜索术语 API：即使 Bangumi 没查到也能直接联网检索并校准新增条目
             try:

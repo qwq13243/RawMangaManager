@@ -735,16 +735,24 @@ class DetailDialog(QDialog):
             self.execute_translation(tasks)
             return
 
-        # 若所有已下载章节均已翻译，询问是否全部重新翻译
+        # 若所有已下载章节都未在追更水位线之后：先续翻被中断的半翻章节（如重翻中途停止），再询问是否全部重翻
         all_dl_tasks = build_tasks(all_models, TaskKind.TRANSLATE, Scope.SELECTED,
                                    criteria=FilterCriteria(only_downloaded=True, only_untranslated=None),
                                    context=self._task_context())
-        already_translated = sum(1 for t in all_dl_tasks if t.is_translated)
+        partial_tasks = [t for t in all_dl_tasks if t.translation_attempted and not t.really_translated()]
+        if partial_tasks:
+            self.execute_translation(partial_tasks)
+            return
+
+        already_translated = sum(1 for t in all_dl_tasks if t.really_translated())
         if already_translated > 0:
             if not self._confirm_retranslate(already_translated, len(all_dl_tasks)):
                 self.log("已取消重新翻译。")
                 return
-            self.execute_translation(all_dl_tasks, force_retranslate_ids={t.chapter_id for t in all_dl_tasks if t.is_translated})
+            self.execute_translation(
+                all_dl_tasks,
+                force_retranslate_ids={t.chapter_id for t in all_dl_tasks if t.really_translated()},
+            )
             return
         self.execute_translation([])
 
@@ -802,7 +810,7 @@ class DetailDialog(QDialog):
         if not tasks:
             self.execute_translation([])
             return
-        retrans_ids = {t.chapter_id for t in tasks if t.is_translated}
+        retrans_ids = {t.chapter_id for t in tasks if t.really_translated()}
         if retrans_ids:
             if not self._confirm_retranslate(len(retrans_ids), len(tasks)):
                 self.log("已取消重新翻译。")

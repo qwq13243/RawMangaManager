@@ -98,6 +98,7 @@ class SaberOCR:
                     else:
                         token_ids = model.generate(pixel_values, max_length=300)
                 decoded = tokenizer.batch_decode(token_ids.cpu(), skip_special_tokens=True)
+                del pixel_values, token_ids
                 outputs.extend(_mocr_post_process(text) for text in decoded)
             except Exception as err:      # noqa: BLE001  极少数异常时退回原逐条路径
                 logger.warning("批量 OCR 失败，回退逐条识别: %s", err)

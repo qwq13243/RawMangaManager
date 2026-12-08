@@ -1433,6 +1433,146 @@ def test_reader_resolves_retranslate_paths_for_raw_and_trans():
         _cleanup()
 
 
+def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
+    """整卷重翻中途停止后，再点翻译选中/启动机翻必须从断点页续翻，绝不回退第 1 页；
+    并且续翻完成后跨中断累积的台词缓存完整保存并在结束后清理。"""
+    import json
+    from app.services.translation_state import DIALOGUE_CACHE_FILE_NAME, STATE_FILE_NAME
+    from core.task_guard import core_task_guard
+    from saber_api_client import TranslationWorker
+    from ui.dialogs import DetailDialog
+
+    core_task_guard.force_release()
+    resource_locks.clear()
+    ids, library = _prepare_db(manga_count=1, chapters=2)
+    try:
+        from unittest.mock import patch
+        db = get_db()
+        db.set_setting("saber_translate_page_retries", "0")
+        db.set_setting("saber_auto_glossary", "1")
+        db.set_setting("saber_low_rpm_mode", "0")
+
+        chapters = db.get_chapters(ids[0])
+        cap_id = chapters[-1][0]    # 第 1 话
+        ch_title = chapters[-1][2]
+        base = os.path.join(library, "Manga 0")
+        chapter_dir = os.path.join(base, ch_title, ch_title)
+        trans_dir = os.path.join(base, ch_title, f"Trans_{ch_title}")
+        os.makedirs(chapter_dir, exist_ok=True)
+        os.makedirs(trans_dir, exist_ok=True)
+
+        # 准备 5 页原图 + 旧的 5 页译图（模拟曾经已全部翻译完成的单行本）
+        for i in range(1, 6):
+            name = f"{i:04d}.jpg"
+            open(os.path.join(chapter_dir, name), "wb").write(b"raw")
+            open(os.path.join(trans_dir, name), "wb").write(b"old-trans")
+        db.repos.chapters.set_media_state(
+            cap_id, local_path=chapter_dir, downloaded=1,
+            total=5, downloaded_pages=5, translated=1, translated_pages=5,
+        )
+
+        # 第 1 次：强制重翻，翻完 2 页后在第 3 页时点击取消
+        worker1 = TranslationWorker([{
+            "cap_id": cap_id, "manga_id": ids[0], "base_dir": base,
+            "ch_title": ch_title, "manga_title": "Manga 0", "glossary": "",
+            "chapter_dir": chapter_dir, "force_retranslate": True,
+        }])
+        seen_run1 = []
+
+        class _CancelAt3Pipeline:
+            def process_image(self, src_path, dst_path, glossary="", stats=None, cancel_check=None):
+                name = os.path.basename(src_path)
+                seen_run1.append(name)
+                if name == "0003.jpg":
+                    worker1.cancel()
+                    return False
+                if stats is not None:
+                    stats["bubbles"] = 1
+                    stats["failed_bubbles"] = 0
+                    jp_line = "上原勇紀、おはよう" if name == "0001.jpg" else f"原文{name}"
+                    stats["dialogue_pairs"] = [(jp_line, f"译文{name}")]
+                open(dst_path, "wb").write(b"new-trans-v2")
+                return True
+
+        worker1.pipeline = _CancelAt3Pipeline()
+        worker1.run()
+
+        assert seen_run1 == ["0001.jpg", "0002.jpg", "0003.jpg"], f"应在 0003.jpg 立刻中止: {seen_run1}"
+
+        # 检查数据库与磁盘状态：is_translated 必须已变为 0，页数为 2/5，且 .translate_state.json 无空壳条目
+        row = db.get_chapter_by_id(cap_id)
+        assert int(row["is_translated"]) == 0, f"取消后 DB is_translated 应为 0，实际 {row['is_translated']}"
+        assert int(row["page_translated"]) == 2, f"取消后 DB page_translated 应为 2，实际 {row['page_translated']}"
+        state_path = os.path.join(trans_dir, STATE_FILE_NAME)
+        st = json.load(open(state_path, encoding="utf-8"))
+        assert set(st.keys()) == {"0001.jpg", "0002.jpg"}, f"未处理页不应写入空壳状态: {st}"
+
+        # 检查 DetailDialog 再次点击「翻译选中」：不应弹重翻确认，不应带 force_retranslate
+        dialog = _isolate_dialog(DetailDialog(ids[0]))
+        _app.processEvents()
+        dialog.load_chapters()
+        target_item = None
+        for idx in range(dialog.list_widget.count()):
+            it = dialog.list_widget.item(idx)
+            if it.data(Qt.UserRole)[0] == cap_id:
+                target_item = it
+                break
+        assert target_item is not None
+        assert "(2/5)" in target_item.text(), f"界面应显示断点进度 (2/5)，实际: {target_item.text()}"
+        target_item.setCheckState(Qt.Checked)
+
+        captured = {}
+        confirm_called = []
+        dialog._confirm_retranslate = lambda *a, **k: (confirm_called.append(a) or True)
+        dialog.execute_translation = lambda tasks, *, force_retranslate_ids=None: captured.update(
+            {"tasks": tasks, "retrans": set(force_retranslate_ids or ())}
+        )
+        dialog.translate_selected()
+        assert not confirm_called, "断点续翻绝不应再弹出重新翻译确认框"
+        assert cap_id not in captured["retrans"], f"半翻章节绝不应再次标记 force_retranslate: {captured}"
+
+        # 第 2 次：不带 force_retranslate 续翻，必须跳过 0001/0002，直接从 0003 翻到 0005
+        worker2 = TranslationWorker([{
+            "cap_id": cap_id, "manga_id": ids[0], "base_dir": base,
+            "ch_title": ch_title, "manga_title": "Manga 0", "glossary": "",
+            "chapter_dir": chapter_dir,
+        }])
+        seen_run2 = []
+
+        class _ResumePipeline:
+            def process_image(self, src_path, dst_path, glossary="", stats=None, cancel_check=None):
+                name = os.path.basename(src_path)
+                seen_run2.append(name)
+                if stats is not None:
+                    stats["bubbles"] = 1
+                    stats["failed_bubbles"] = 0
+                    jp_line = "上原勇紀、おはよう" if name == "0001.jpg" else f"原文{name}"
+                    stats["dialogue_pairs"] = [(jp_line, f"译文{name}")]
+                open(dst_path, "wb").write(b"new-trans-v2")
+                return True
+
+        worker2.pipeline = _ResumePipeline()
+        glossary_seen = []
+
+        def _fake_glossary_llm(system_prompt, user_prompt, **kwargs):
+            glossary_seen.append(user_prompt)
+            return '[{"src":"上原勇紀","dst":"上原勇纪","note":"男，主角"}]'
+
+        with patch("core.saber.translator.run_glossary_llm_call", side_effect=_fake_glossary_llm):
+            worker2.run()
+
+        assert seen_run2 == ["0003.jpg", "0004.jpg", "0005.jpg"], f"续翻必须从第 3 页开始，实际: {seen_run2}"
+        row2 = db.get_chapter_by_id(cap_id)
+        assert int(row2["is_translated"]) == 1 and int(row2["page_translated"]) == 5
+        assert not os.path.exists(os.path.join(trans_dir, DIALOGUE_CACHE_FILE_NAME)), "整话完成后应清理台词缓存"
+        assert glossary_seen and "上原勇紀、おはよう" in glossary_seen[0] and "原文0005.jpg" in glossary_seen[0], \
+            f"跨中断续翻完成后，术语提取必须拿到第 1~5 页全部对话: {glossary_seen}"
+        detail_after = db.get_manga_detail(ids[0])
+        assert "上原勇紀" in (detail_after["glossary"] or ""), "章末术语提取结果应写入漫画术语表"
+    finally:
+        _cleanup()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

@@ -92,6 +92,7 @@ class _WebGlossaryLookupThread(QThread):
                     sp, up, cancel_check=self._cancel_event.is_set
                 ),
                 dedicated_search_llm=is_dedicated_glossary_search_enabled(),
+                cancel_check=self._cancel_event.is_set,
             )
             if not self._cancel_event.is_set():
                 self.done_signal.emit(result)

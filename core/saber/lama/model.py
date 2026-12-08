@@ -592,8 +592,8 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
         new_w = max(32, int(round(orig_w * scale)))
         new_h = max(32, int(round(orig_h * scale)))
         work_image_np = cv2.resize(orig_image_np, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        work_mask_np = cv2.resize(orig_mask_np, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
-        work_mask_np = np.where(work_mask_np > 127, 255, 0).astype(np.uint8)
+        work_mask_np = cv2.resize(orig_mask_np, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        work_mask_np = np.where(work_mask_np > 0, 255, 0).astype(np.uint8)
         resized_for_lama = True
         logger.debug("LaMa 推理缩放 %dx%d -> %dx%d（非遮罩区保持原图无损）",
                      orig_w, orig_h, new_w, new_h)
