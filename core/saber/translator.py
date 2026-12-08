@@ -681,6 +681,11 @@ def list_models(base_url, api_key=None, timeout=10, proxy=None):
     if not base.lower().startswith('http'):
         return [], "Base URL 需要以 http:// 或 https:// 开头"
 
+    # B站 Index-Translate 免费公网接口不暴露 /v1/models，直接返回官方支持的模型清单
+    if "index-translate.bilibili.com" in base.lower():
+        from core.trans.adapters.index_translate import INDEX_TRANSLATE_MODELS
+        return list(INDEX_TRANSLATE_MODELS), ""
+
     candidates = [base]
     if not base.lower().endswith('/v1') and '/v1' not in base.lower():
         candidates.append(base + '/v1')

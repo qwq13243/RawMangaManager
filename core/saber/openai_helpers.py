@@ -45,6 +45,11 @@ def create_openai_client(
     """
     创建 OpenAI 客户端（支持自动绕过本地服务的代理，以及显式指定远程代理）
     """
+    # B站 Index-Translate 公网接口需要官方客户端 UA，避免 OpenAI SDK 默认 UA 被返回 412
+    extra_headers = {}
+    if base_url and "index-translate.bilibili.com" in str(base_url).lower():
+        extra_headers["User-Agent"] = "Index-Translate-Client/1.0"
+
     # 为本地服务创建无代理的 HTTP 客户端
     if is_local_service(base_url):
         logger.info(f"检测到本地服务 ({base_url})，禁用代理以避免连接失败")
@@ -59,6 +64,7 @@ def create_openai_client(
             api_key=api_key,
             base_url=base_url,
             http_client=http_client,
+            default_headers=extra_headers or None,
             max_retries=0,
         )
         
@@ -75,6 +81,7 @@ def create_openai_client(
             api_key=api_key,
             base_url=base_url,
             http_client=http_client,
+            default_headers=extra_headers or None,
             max_retries=0,
         )
         logger.debug(f"已创建带代理 OpenAI 客户端: {base_url or '默认'} (proxy={proxy_url})")
@@ -84,6 +91,7 @@ def create_openai_client(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
+            default_headers=extra_headers or None,
             max_retries=0,
         )
         logger.debug(f"已创建 OpenAI 客户端: {base_url or '默认'}")

@@ -13,8 +13,8 @@ from typing import Callable, Dict, List, Optional
 
 from .base import (ProviderAdapter, ProviderCapabilities, ProviderNotImplemented,
                    ProviderSpec, RequestContext)
-from .adapters import (CaiyunAdapter, GeminiAdapter, OllamaAdapter, OpenAiCompatAdapter,
-                       SakuraAdapter)
+from .adapters import (CaiyunAdapter, GeminiAdapter, IndexTranslateAdapter, OllamaAdapter,
+                       OpenAiCompatAdapter, SakuraAdapter)
 
 AdapterFactory = Callable[[ProviderSpec], ProviderAdapter]
 
@@ -138,6 +138,16 @@ def _register_builtin() -> None:
                                                        openai_compatible=False,
                                                        note="本地 ollama，模型名填本地已拉取的模型")),
         factory=OllamaAdapter)
+    registry.register(
+        ProviderSpec(key="index_translate", label="index_translate（B站免费公网）",
+                     default_base_url="https://index-translate.bilibili.com/v1",
+                     default_model="Index-Translate-35B-A3B",
+                     capabilities=ProviderCapabilities(needs_api_key=False,
+                                                       supports_temperature=True,
+                                                       translation_pairs=(("ja", "zh"), ("en", "zh"),
+                                                                          ("ko", "zh")),
+                                                       note="B站开源 Index-Translate 免费公网接口（无需 API Key）")),
+        factory=IndexTranslateAdapter)
     registry.register(
         ProviderSpec(key="custom", label="custom（自定义 OpenAI 兼容服务）", default_base_url="",
                      capabilities=ProviderCapabilities(base_url_from_settings=True,

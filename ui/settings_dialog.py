@@ -379,8 +379,16 @@ class SettingsDialog(QDialog):
             self.base_url_input.setText(builtin)
             self.base_url_input.setReadOnly(True)
             self.base_url_input.setStyleSheet("background: #F0F0F0; color: #666;")
-            self.lbl_base_url_hint.setText("<span style='color:gray; font-size:10px;'>"
-                                           "内置服务地址（自动使用，不可编辑）</span>")
+            note = (spec.capabilities.note if spec and spec.capabilities.note else "内置服务地址（自动使用，不可编辑）")
+            self.lbl_base_url_hint.setText(f"<span style='color:gray; font-size:10px;'>{note}</span>")
+            if provider == "index_translate":
+                from core.trans.adapters.index_translate import INDEX_TRANSLATE_MODELS
+                cur_m = self.model_combo.currentText().strip()
+                if cur_m not in INDEX_TRANSLATE_MODELS:
+                    self.model_combo.clear()
+                    self.model_combo.addItems(INDEX_TRANSLATE_MODELS)
+                    self.model_combo.setCurrentText(INDEX_TRANSLATE_MODELS[0])
+                    self._fetched_models = list(INDEX_TRANSLATE_MODELS)
 
     def _current_base_url(self):
         from core.trans import registry as provider_registry

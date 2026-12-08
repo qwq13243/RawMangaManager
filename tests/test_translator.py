@@ -457,6 +457,40 @@ def test_clean_translated_item_strips_leaked_multi_bubble_dump():
     assert _clean_translated_item("<|12>|单独一条") == "单独一条"
 
 
+def test_index_translate_adapter_protocol_and_prompt():
+    from core.trans.adapters.index_translate import (
+        INDEX_TRANSLATE_MODELS,
+        IndexTranslateAdapter,
+        build_index_translate_prompt,
+    )
+
+    spec = registry.get("index_translate")
+    assert spec is not None and spec.capabilities.needs_api_key is False
+    assert "index-translate.bilibili.com" in spec.default_base_url
+
+    req = TextRequest(
+        text="待翻译文本：\n[[0]]〆切は間に合ったけど\n[[1]]黒戸くん",
+        system_prompt="术语表：\n- 黒戸 → 黑户（男）",
+        model="Index-Translate-35B-A3B",
+        target_language="zh",
+    )
+    prompt = build_index_translate_prompt(req)
+    assert "【硬性要求】专名/术语对照: 黒戸→黑户" in prompt
+    assert "黒戸→黑户（男）" not in prompt, "括号备注必须从译名右侧剥离，避免被写进译文"
+    assert "黑户:男" in prompt
+    assert "[[0]]〆切は間に合ったけど" in prompt
+    assert "严格保留对应的 [[n]] 编号前缀" in prompt
+
+    adapter = IndexTranslateAdapter(spec)
+    headers = adapter._headers(RequestContext())
+    assert headers["User-Agent"] == "Index-Translate-Client/1.0"
+    assert "Authorization" not in headers
+    payload = adapter._payload(req, stream=True)
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert payload["stream"] is True
+    assert adapter.list_models(RequestContext()) == INDEX_TRANSLATE_MODELS
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

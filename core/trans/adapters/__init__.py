@@ -8,8 +8,16 @@
 """
 from .caiyun import CaiyunAdapter
 from .gemini import GeminiAdapter
+from .index_translate import IndexTranslateAdapter
 from .ollama import OllamaAdapter
 from .openai_compat import OpenAiCompatAdapter
 from .sakura import SakuraAdapter
 
-__all__ = ["CaiyunAdapter", "GeminiAdapter", "OllamaAdapter", "OpenAiCompatAdapter", "SakuraAdapter"]
+__all__ = [
+    "CaiyunAdapter",
+    "GeminiAdapter",
+    "IndexTranslateAdapter",
+    "OllamaAdapter",
+    "OpenAiCompatAdapter",
+    "SakuraAdapter",
+]
