@@ -95,6 +95,53 @@ class OpenAiCompatAdapter:
             raise ProviderError(f"{self.spec.label} 返回格式错误")
         return str(content).strip()
 
+    def translate_text_stream(self, request: TextRequest, ctx: RequestContext, *,
+                              on_delta=None, on_thinking=None, cancel_check=None) -> str:
+        """流式调用 chat/completions，逐块回调正文增量，避免大批量响应长时间静默超时。"""
+        client = self._client(request, ctx)
+        kwargs = {}
+        temperature = request.temperature if request.temperature is not None else self.temperature
+        if temperature is not None and self.spec.capabilities.supports_temperature:
+            kwargs["temperature"] = temperature
+        stream = client.chat.completions.create(
+            model=request.model or self.spec.default_model,
+            messages=request.messages(self.default_prompt),
+            stream=True,
+            **kwargs,
+        )
+        chunks: List[str] = []
+        notified_thinking = False
+        try:
+            for chunk in stream:
+                if cancel_check and cancel_check():
+                    break
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                reasoning = getattr(delta, "reasoning_content", None) or ""
+                if reasoning and not notified_thinking and on_thinking is not None:
+                    notified_thinking = True
+                    on_thinking()
+                piece = getattr(delta, "content", None) or ""
+                if piece:
+                    chunks.append(piece)
+                    if on_delta is not None:
+                        on_delta(piece)
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:      # noqa: BLE001
+                    pass
+        result = "".join(chunks).strip()
+        if not result and not (cancel_check and cancel_check()):
+            raise ProviderError(f"{self.spec.label} 流式返回空结果")
+        return result
+
     def list_models(self, ctx: RequestContext) -> List[str]:
         if not self.spec.capabilities.supports_model_list:
             return []

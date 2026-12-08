@@ -70,16 +70,18 @@ def create_openai_client(
         client = OpenAI(
             api_key=api_key,
             base_url=base_url,
-            http_client=http_client
+            http_client=http_client,
+            max_retries=0,
         )
         
         logger.debug(f"已创建无代理 OpenAI 客户端: {base_url}")
     else:
-        # 远程服务使用默认配置（会使用系统代理）
+        # 远程服务使用默认配置（会使用系统代理）；禁用 SDK 内置隐式重试，避免绕过 RPM 限流并叠加超时
         client = OpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=timeout
+            timeout=timeout,
+            max_retries=0,
         )
         logger.debug(f"已创建 OpenAI 客户端: {base_url or '默认'}")
     

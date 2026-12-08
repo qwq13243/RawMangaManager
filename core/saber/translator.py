@@ -206,7 +206,7 @@ def translate_batch_text(text_list, target_language, model_provider,
     if glossary and glossary.strip():
         system_prompt += f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
     
-    system_prompt += "\n重要：请严格按照 <|n|> 格式返回，不要包含其他解释性文字。"
+    system_prompt += "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
 
     if os.environ.get("MANGA_PROMPT_DEBUG", "0") == "1":
         logger.info("=== SYSTEM PROMPT BEGIN ===\n" + system_prompt + "\n=== SYSTEM PROMPT END ===")
@@ -304,6 +304,219 @@ def translate_batch_text(text_list, target_language, model_provider,
     remaining = sum(1 for value in final_output if _is_failed_result(value))
     if remaining:
         logger.warning("批量翻译仍有 %d/%d 条失败（渲染时会保留原文）", remaining, len(valid_texts))
+
+    return final_output
+
+
+class _IncrementalBatchParser:
+    """增量解析流式输出的 <|n|> 文本：一旦看到下一个标记 <|m|>，立即产出已完整接收的条目。"""
+
+    _TAG_RE = re.compile(r"<\|(\d+)\|>")
+
+    def __init__(self, expected_count: int):
+        self.expected_count = expected_count
+        self.buffer = ""
+        self.results = {}
+        self.emitted = set()
+
+    def feed(self, delta: str):
+        if not delta:
+            return []
+        self.buffer += delta
+        matches = list(self._TAG_RE.finditer(self.buffer))
+        if len(matches) < 2:
+            return []
+        ready = []
+        for i in range(len(matches) - 1):
+            idx = int(matches[i].group(1))
+            if idx in self.emitted or not (0 <= idx < self.expected_count):
+                continue
+            text = self.buffer[matches[i].end():matches[i + 1].start()].strip()
+            self.results[idx] = text
+            self.emitted.add(idx)
+            ready.append((idx, text))
+        return ready
+
+    def finish(self):
+        """流结束后产出最后一个条目，并在标记不足时用兜底解析补齐。"""
+        ready = []
+        matches = list(self._TAG_RE.finditer(self.buffer))
+        if matches:
+            last = matches[-1]
+            idx = int(last.group(1))
+            if idx not in self.emitted and 0 <= idx < self.expected_count:
+                text = self.buffer[last.end():].strip()
+                self.results[idx] = text
+                self.emitted.add(idx)
+                ready.append((idx, text))
+        if len(self.results) < self.expected_count and self.buffer.strip():
+            fallback = _parse_batch_response(self.buffer, self.expected_count)
+            for idx, text in enumerate(fallback):
+                if idx not in self.emitted and not _is_failed_result(text):
+                    self.results[idx] = text
+                    self.emitted.add(idx)
+                    ready.append((idx, text))
+        return ready
+
+
+def translate_batch_stream(text_list, target_language, model_provider,
+                           api_key=None, model_name=None, prompt_content=None,
+                           custom_base_url=None,
+                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
+                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
+                           glossary: str = "",
+                           item_retries: int = 2,
+                           on_item=None,
+                           on_thinking=None,
+                           cancel_check=None,
+                           timeout: float = 90.0):
+    """流式批量翻译：单次 API 请求内按 <|n|> 边收边回调 on_item(orig_idx, text)，
+    让上层在收到一页全部气泡后立刻渲染保存，无需等待整批全部吐完。
+    """
+    if not text_list:
+        return []
+
+    valid_indices = []
+    valid_texts = []
+    for i, text in enumerate(text_list):
+        if text and text.strip():
+            valid_indices.append(i)
+            valid_texts.append(text)
+
+    if not valid_texts:
+        return [""] * len(text_list)
+
+    spec = provider_registry.get(model_provider)
+    adapter = provider_registry.create(model_provider)
+    if adapter is None or not hasattr(adapter, "translate_text_stream"):
+        # 非流式服务商（如彩云/Ollama/测试桩）无缝退回到普通批量翻译
+        results = translate_batch_text(
+            text_list, target_language, model_provider,
+            api_key=api_key, model_name=model_name, prompt_content=prompt_content,
+            custom_base_url=custom_base_url,
+            rpm_limit_translation=rpm_limit_translation,
+            max_retries=max_retries, glossary=glossary,
+            item_retries=item_retries, batch_retry=True, timeout=timeout,
+        )
+        if on_item is not None:
+            for idx in valid_indices:
+                on_item(idx, results[idx])
+        return results
+
+    batch_prompt = _assemble_batch_prompt(valid_texts)
+    system_prompt = prompt_content or constants.DEFAULT_PROMPT
+    if glossary and glossary.strip():
+        system_prompt += (
+            f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n"
+            "请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
+        )
+    system_prompt += "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
+
+    if rpm_limit_translation and rpm_limit_translation > 0:
+        with _limiter_lock:
+            _limiter.reconfigure(rpm_limit_translation)
+
+    request = TextRequest(
+        text=batch_prompt,
+        system_prompt=system_prompt,
+        model=model_name or spec.default_model,
+        target_language=target_language,
+        timeout=float(timeout or 90.0),
+    )
+    ctx = RequestContext(
+        api_key=(api_key or "").strip(),
+        base_url=custom_base_url or spec.default_base_url,
+        policy=_http_policy,
+        session=_http_session,
+    )
+
+    final_output = [""] * len(text_list)
+    for idx in valid_indices:
+        final_output[idx] = "【翻译失败】"
+    notified_orig = set()
+
+    def _deliver(valid_pos: int, text: str):
+        orig_idx = valid_indices[valid_pos]
+        final_output[orig_idx] = text
+        if on_item is not None and orig_idx not in notified_orig and not _is_failed_result(text):
+            notified_orig.add(orig_idx)
+            on_item(orig_idx, text)
+
+    attempts = max(1, int(max_retries or 1))
+    logger.info("开始流式批量翻译 %d 条文本 (服务商: %s, RPM: %s)...",
+                len(valid_texts), model_provider,
+                rpm_limit_translation if rpm_limit_translation > 0 else "无")
+
+    for attempt in range(1, attempts + 1):
+        if cancel_check and cancel_check():
+            return final_output
+        parser = _IncrementalBatchParser(len(valid_texts))
+
+        def _on_delta(piece: str, _parser=parser):
+            for vpos, text in _parser.feed(piece):
+                _deliver(vpos, text)
+
+        try:
+            if rpm_limit_translation and rpm_limit_translation > 0:
+                _limiter.acquire()
+            adapter.translate_text_stream(
+                request, ctx,
+                on_delta=_on_delta,
+                on_thinking=on_thinking,
+                cancel_check=cancel_check,
+            )
+            for vpos, text in parser.finish():
+                _deliver(vpos, text)
+            break
+        except Exception as e:      # noqa: BLE001
+            # 即使流中途断开，也先收割已流出的完整条目
+            for vpos, text in parser.finish():
+                _deliver(vpos, text)
+            logger.error("流式批量翻译失败 (尝试 %d/%d): %s", attempt, attempts, describe_error(e))
+            if attempt >= attempts or (cancel_check and cancel_check()):
+                break
+            retry_after = parse_retry_after(
+                getattr(getattr(e, "response", None), "headers", {}).get("Retry-After")
+                if getattr(e, "response", None) is not None else None
+            )
+            delay = _retry_policy.delay_for(attempt, retry_after)
+            logger.info("等待 %.1fs 后重试流式批量翻译", delay)
+            time.sleep(delay)
+
+    # 如有漏翻条目，合并补发一次小批量（节省 RPM）
+    rounds = max(0, int(item_retries or 0))
+    for attempt in range(1, rounds + 1):
+        if cancel_check and cancel_check():
+            break
+        failed_positions = [pos for pos, orig_idx in enumerate(valid_indices)
+                            if _is_failed_result(final_output[orig_idx])]
+        if not failed_positions:
+            break
+        logger.warning("流式批量翻译有 %d/%d 条缺失，开始第 %d/%d 轮合并补发",
+                       len(failed_positions), len(valid_texts), attempt, rounds)
+        retry_texts = [valid_texts[pos] for pos in failed_positions]
+        retry_prompt = _assemble_batch_prompt(retry_texts)
+        retry_raw = translate_single_text(
+            retry_prompt,
+            target_language,
+            model_provider,
+            api_key,
+            model_name,
+            prompt_content=system_prompt,
+            use_json_format=False,
+            custom_base_url=custom_base_url,
+            rpm_limit_translation=rpm_limit_translation,
+            max_retries=max(1, int(max_retries)),
+            timeout=float(timeout or 90.0),
+        )
+        retry_parsed = _parse_batch_response(retry_raw, len(retry_texts))
+        recovered = 0
+        for pos, cand in zip(failed_positions, retry_parsed):
+            if not _is_failed_result(cand):
+                _deliver(pos, str(cand).strip())
+                recovered += 1
+        if recovered == 0 or recovered == len(failed_positions):
+            break
 
     return final_output
 

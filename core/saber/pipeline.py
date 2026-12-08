@@ -10,6 +10,8 @@
 扩展点：`pipeline.runner.add_stage(...)` / `add_hook(Hook("after_translate", fn))`。
 """
 import logging
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
@@ -21,7 +23,7 @@ from .stages import (DetectPlan, Hook, MaskPlan, OcrPlan, PageContext, PipelineR
                      RenderPlan, StagePlan, TranslatePlan)
 from .stages_impl import apply_auto_font_sizes, default_stages
 from .translator import _is_failed_result as _is_failed_translation
-from .translator import translate_batch_text
+from .translator import translate_batch_stream, translate_batch_text
 
 logger = logging.getLogger("SaberPipeline")
 
@@ -145,13 +147,13 @@ class SaberPipeline:
                               api_key=None,
                               model_name=None,
                               glossary="",
-                              max_bubbles_per_batch: int = 100,
-                              max_pages_per_batch: int = 15,
+                              max_bubbles_per_batch: int = 50,
+                              max_pages_per_batch: int = 6,
                               progress_cb=None,
                               cancel_check=None):
-        """低 RPM 适配：把多页气泡合并为极少次批量翻译请求，并与 GPU 消字并行执行。
-
-        逐页产出 `(src_path, dst_path, ok, stats)`，调用方可按原有清单逻辑记录每页状态。
+        """低 RPM 流式合并翻译：每 ~6 页 / 50 气泡合并为 1 次流式请求，
+        同时后台 GPU 并行消字；流式传输中每收完一页的全部气泡就立刻渲染、落盘并产出，
+        既大幅降低 RPM 消耗，又能一页一页实时看到出图进度且避免长响应超时。
         """
         base_plan = self.build_stage_plan(
             target_language=target_language, detector_key=detector_key,
@@ -166,39 +168,94 @@ class SaberPipeline:
         chunk_entries = []      # list of (src_path, dst_path, PageContext, text_blocks)
         chunk_bubbles = 0
 
+        def _render_entry(idx, entries, per_page_total, per_page_failed):
+            src_path, dst_path, pctx, _tb = entries[idx]
+            total_b = per_page_total[idx]
+            failed_b = per_page_failed[idx]
+            pctx.stats["bubbles"] = total_b
+            pctx.stats["failed_bubbles"] = failed_b
+            pctx.stats["translated_ok"] = max(0, total_b - failed_b)
+            if not pctx.ok:
+                return (src_path, dst_path, False, dict(pctx.stats))
+            pctx = self.runner.run_page(pctx, render_plan)
+            final_image = pctx.cache.get("final") if pctx.ok else None
+            if final_image is None:
+                return (src_path, dst_path, False, dict(pctx.stats))
+            try:
+                final_image.save(dst_path)
+                return (src_path, dst_path, True, dict(pctx.stats))
+            except Exception as error:      # noqa: BLE001
+                logger.error("保存渲染图失败 %s: %s", dst_path, error)
+                pctx.stats["save_error"] = str(error)
+                return (src_path, dst_path, False, dict(pctx.stats))
+
         def _flush_chunk():
             nonlocal chunk_entries, chunk_bubbles
             if not chunk_entries:
-                return []
+                return
             entries = chunk_entries
             chunk_entries = []
             chunk_bubbles = 0
 
             flat_texts = []
             flat_refs = []      # (entry_idx, block)
-            for idx, (_src, _dst, pctx, text_blocks) in enumerate(entries):
+            for idx, (_src, _dst, _pctx, text_blocks) in enumerate(entries):
                 for block in text_blocks:
                     flat_texts.append(block.original_text)
                     flat_refs.append((idx, block))
 
             if progress_cb and flat_texts:
                 progress_cb(
-                    f"  - 低RPM合并翻译: {len(entries)} 页共 {len(flat_texts)} 个气泡（1次请求 + 并行消字）"
+                    f"  - 流式合并翻译: {len(entries)} 页共 {len(flat_texts)} 个气泡（1次流式请求 + 并行消字）"
                 )
 
-            def _run_masks():
-                for _src, _dst, pctx, _tb in entries:
-                    if cancel_check and cancel_check():
-                        return
-                    self.runner.run_page(pctx, mask_plan)
+            mask_ready = [threading.Event() for _ in entries]
+            ready_queue: queue.Queue = queue.Queue()
+            per_page_total = [len(tb) for _s, _d, _c, tb in entries]
+            per_page_done = [0] * len(entries)
+            per_page_failed = [0] * len(entries)
+            dispatched = set()
+            state_lock = threading.Lock()
 
-            translated_results = None
-            trans_error = None
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                mask_future = pool.submit(_run_masks)
-                if flat_texts:
+            def _run_masks():
+                for idx, (_src, _dst, pctx, _tb) in enumerate(entries):
                     try:
-                        translated_results = translate_batch_text(
+                        if not (cancel_check and cancel_check()):
+                            self.runner.run_page(pctx, mask_plan)
+                    finally:
+                        mask_ready[idx].set()
+
+            def _dispatch_page(entry_idx: int):
+                with state_lock:
+                    if entry_idx in dispatched:
+                        return
+                    dispatched.add(entry_idx)
+                mask_ready[entry_idx].wait()
+                ready_queue.put(entry_idx)
+
+            def _on_stream_item(pos: int, trans_text: str):
+                if pos < 0 or pos >= len(flat_refs):
+                    return
+                entry_idx, block = flat_refs[pos]
+                should_dispatch = False
+                with state_lock:
+                    if not getattr(block, "translation_successful", False):
+                        block.translated_text = trans_text
+                        block.translation_successful = True
+                        per_page_done[entry_idx] += 1
+                        if per_page_done[entry_idx] >= per_page_total[entry_idx]:
+                            should_dispatch = True
+                if should_dispatch:
+                    _dispatch_page(entry_idx)
+
+            def _on_thinking():
+                if progress_cb:
+                    progress_cb("  - 模型正在思考中，即将逐页流式输出译文...")
+
+            def _run_translate():
+                try:
+                    if flat_texts:
+                        results = translate_batch_stream(
                             flat_texts,
                             target_language=trans_plan.pair[1],
                             model_provider=trans_plan.provider,
@@ -209,59 +266,45 @@ class SaberPipeline:
                             max_retries=trans_plan.max_retries,
                             glossary=trans_plan.glossary,
                             item_retries=trans_plan.item_retries,
-                            batch_retry=True,
+                            on_item=_on_stream_item,
+                            on_thinking=_on_thinking,
+                            cancel_check=cancel_check,
                         )
-                    except Exception as error:      # noqa: BLE001
-                        trans_error = error
-                        logger.error("跨页合并翻译失败: %s", error)
-                mask_future.result()
-
-            if cancel_check and cancel_check():
-                return []
-
-            per_page_failed = [0] * len(entries)
-            per_page_total = [len(tb) for _s, _d, _c, tb in entries]
-            if trans_error is not None or translated_results is None:
-                for entry_idx, block in flat_refs:
-                    block.translated_text = getattr(block, "original_text", "") or ""
-                    block.translation_successful = False
-                    per_page_failed[entry_idx] += 1
-            else:
-                for pos, (entry_idx, block) in enumerate(flat_refs):
-                    trans_text = translated_results[pos] if pos < len(translated_results) else "【翻译失败】"
-                    if _is_failed_translation(trans_text):
-                        block.translated_text = getattr(block, "original_text", "") or ""
-                        block.translation_successful = False
-                        per_page_failed[entry_idx] += 1
-                    else:
-                        block.translated_text = trans_text
-                        block.translation_successful = True
-
-            outcomes = []
-            for idx, (src_path, dst_path, pctx, _tb) in enumerate(entries):
-                if cancel_check and cancel_check():
-                    break
-                total_b = per_page_total[idx]
-                failed_b = per_page_failed[idx]
-                pctx.stats["bubbles"] = total_b
-                pctx.stats["failed_bubbles"] = failed_b
-                pctx.stats["translated_ok"] = max(0, total_b - failed_b)
-                if not pctx.ok:
-                    outcomes.append((src_path, dst_path, False, dict(pctx.stats)))
-                    continue
-                pctx = self.runner.run_page(pctx, render_plan)
-                final_image = pctx.cache.get("final") if pctx.ok else None
-                if final_image is None:
-                    outcomes.append((src_path, dst_path, False, dict(pctx.stats)))
-                    continue
-                try:
-                    final_image.save(dst_path)
-                    outcomes.append((src_path, dst_path, True, dict(pctx.stats)))
+                        for pos, (entry_idx, block) in enumerate(flat_refs):
+                            if getattr(block, "translation_successful", False):
+                                continue
+                            cand = results[pos] if pos < len(results) else "【翻译失败】"
+                            if _is_failed_translation(cand):
+                                block.translated_text = getattr(block, "original_text", "") or ""
+                                block.translation_successful = False
+                                per_page_failed[entry_idx] += 1
+                            else:
+                                block.translated_text = cand
+                                block.translation_successful = True
                 except Exception as error:      # noqa: BLE001
-                    logger.error("保存渲染图失败 %s: %s", dst_path, error)
-                    pctx.stats["save_error"] = str(error)
-                    outcomes.append((src_path, dst_path, False, dict(pctx.stats)))
-            return outcomes
+                    logger.error("流式合并翻译异常: %s", error)
+                    for entry_idx, block in flat_refs:
+                        if not getattr(block, "translation_successful", False):
+                            block.translated_text = getattr(block, "original_text", "") or ""
+                            block.translation_successful = False
+                            per_page_failed[entry_idx] += 1
+                finally:
+                    for idx in range(len(entries)):
+                        _dispatch_page(idx)
+                    ready_queue.put(None)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                mask_future = pool.submit(_run_masks)
+                trans_future = pool.submit(_run_translate)
+                while True:
+                    entry_idx = ready_queue.get()
+                    if entry_idx is None:
+                        break
+                    if cancel_check and cancel_check():
+                        continue
+                    yield _render_entry(entry_idx, entries, per_page_total, per_page_failed)
+                mask_future.result()
+                trans_future.result()
 
         for src_path, dst_path in page_pairs:
             if cancel_check and cancel_check():

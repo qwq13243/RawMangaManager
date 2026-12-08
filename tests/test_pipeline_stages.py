@@ -289,6 +289,7 @@ def test_plan_projects_translate_settings():
 
 
 def test_process_chapter_batch_merges_multiple_pages_into_one_api_call():
+    import threading
     import core.saber.pipeline as pipeline_mod
     tmp = tempfile.mkdtemp(prefix="rmm_ch_batch_")
     pairs = []
@@ -307,26 +308,42 @@ def test_process_chapter_batch_merges_multiple_pages_into_one_api_call():
             return _DetResult([_Block((5, 5, 25, 30)), _Block((30, 5, 55, 30))], mask="MASK")
 
     batch_calls = []
+    page0_yielded_before_stream_end = []
+    gate = threading.Event()
 
-    def fake_batch_translate(texts, **kwargs):
-        batch_calls.append((list(texts), kwargs.get("batch_retry")))
+    def fake_stream_translate(texts, **kwargs):
+        batch_calls.append(list(texts))
+        on_item = kwargs.get("on_item")
+        # 先吐出第 0 页的两个气泡，卡在 gate 等主线程立刻把第 0 页产出落盘
+        on_item(0, "译0")
+        on_item(1, "译1")
+        gate.wait(timeout=3.0)
+        for i in range(2, len(texts)):
+            on_item(i, f"译{i}")
         return [f"译{i}" for i in range(len(texts))]
 
     original = _patch_heavy()
-    orig_pipe_trans = pipeline_mod.translate_batch_text
-    pipeline_mod.translate_batch_text = fake_batch_translate
+    orig_pipe_stream = pipeline_mod.translate_batch_stream
+    pipeline_mod.translate_batch_stream = fake_stream_translate
     try:
         pipeline = SaberPipeline.__new__(SaberPipeline)
         pipeline.detector = _PerPageDetector()
         pipeline.ocr = _StubOcr("テスト")
         pipeline.runner = PipelineRunner(stages_impl.default_stages(pipeline.detector, pipeline.ocr))
-        outcomes = list(pipeline.process_chapter_batch(pairs, glossary="术语"))
+        outcomes = []
+        for outcome in pipeline.process_chapter_batch(pairs, glossary="术语"):
+            outcomes.append(outcome)
+            if len(outcomes) == 1:
+                page0_yielded_before_stream_end.append(not gate.is_set())
+                gate.set()
     finally:
-        pipeline_mod.translate_batch_text = orig_pipe_trans
+        gate.set()
+        pipeline_mod.translate_batch_stream = orig_pipe_stream
         _restore(original)
 
-    assert len(batch_calls) == 1, f"3 页 6 个气泡应合并为 1 次翻译请求，实际 {len(batch_calls)} 次"
-    assert len(batch_calls[0][0]) == 6 and batch_calls[0][1] is True
+    assert len(batch_calls) == 1, f"3 页 6 个气泡应合并为 1 次流式请求，实际 {len(batch_calls)} 次"
+    assert len(batch_calls[0]) == 6
+    assert page0_yielded_before_stream_end == [True], "第 1 页应在流式响应尚未结束前就立刻渲染并产出"
     assert len(outcomes) == 3
     for _src, dst, ok, stats in outcomes:
         assert ok is True and os.path.isfile(dst)

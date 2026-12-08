@@ -388,6 +388,36 @@ def test_batch_retry_merges_failed_items_into_single_call():
     assert len(calls) == 2, f"2 条失败项应合并为 1 次补发请求（共 2 次），实际 {len(calls)} 次"
 
 
+def test_translate_batch_stream_emits_items_incrementally():
+    import core.saber.translator as module
+    streamed = []
+
+    class _StreamingAdapter:
+        def translate_text(self, request, ctx):
+            raise AssertionError("流式适配器应走 translate_text_stream")
+
+        def translate_text_stream(self, request, ctx, *, on_delta=None, on_thinking=None, cancel_check=None):
+            if on_thinking:
+                on_thinking()
+            for chunk in ("<|0|>早", "上好\n<|1|>你", "好啊\n<|2|>再见"):
+                on_delta(chunk)
+            return "<|0|>早上好\n<|1|>你好啊\n<|2|>再见"
+
+    thinking_seen = []
+    spec = ProviderSpec(key="test-stream-inc", label="测试流式增量",
+                        capabilities=ProviderCapabilities(needs_api_key=False))
+    registry.register(spec, lambda s: _StreamingAdapter())
+    result = module.translate_batch_stream(
+        ["a", "b", "c"], "zh", "test-stream-inc", api_key="k", model_name="m",
+        rpm_limit_translation=0, max_retries=1, item_retries=0,
+        on_item=lambda idx, txt: streamed.append((idx, txt)),
+        on_thinking=lambda: thinking_seen.append(True),
+    )
+    assert thinking_seen == [True]
+    assert streamed == [(0, "早上好"), (1, "你好啊"), (2, "再见")]
+    assert result == ["早上好", "你好啊", "再见"]
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
