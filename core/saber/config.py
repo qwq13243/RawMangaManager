@@ -61,6 +61,14 @@ class SaberConfig:
 
     # Detection Settings
     @property
+    def detector_model(self):
+        return db.get_setting('saber_detector_model', 'default') or 'default'
+
+    @property
+    def detect_size(self):
+        return int(db.get_setting('saber_detect_size', '1536'))
+
+    @property
     def detect_expand_global(self):
         return int(db.get_setting('saber_detect_expand_global', '0'))
     

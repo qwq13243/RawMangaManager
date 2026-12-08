@@ -1173,6 +1173,66 @@ def test_cover_service_set_cover_writes_db():
         _cleanup()
 
 
+def test_settings_dialog_persists_detector_and_detect_size():
+    _prepare_db(manga_count=0, chapters=0)
+    try:
+        from ui.settings_dialog import SettingsDialog
+        db = get_db()
+        dlg = SettingsDialog()
+        rtdetr_idx = dlg.detector_combo.findData("rtdetr")
+        assert rtdetr_idx >= 0
+        dlg.detector_combo.setCurrentIndex(rtdetr_idx)
+        assert dlg.detect_size_combo.isEnabled() is False, "选 RT-DETR 时 DBNet 分辨率下拉应置灰"
+        size_idx = dlg.detect_size_combo.findData(2048)
+        assert size_idx >= 0
+        dlg.detect_size_combo.setCurrentIndex(size_idx)
+        dlg.save_settings()
+        dlg.close()
+
+        assert db.get_setting("saber_detector_model") == "rtdetr"
+        assert db.get_setting("saber_detect_size") == "2048"
+
+        dlg2 = SettingsDialog()
+        assert dlg2.detector_combo.currentData() == "rtdetr"
+        assert dlg2.detect_size_combo.currentData() == 2048
+        dlg2.close()
+    finally:
+        _cleanup()
+
+
+def test_reader_resolves_retranslate_paths_for_raw_and_trans():
+    _prepare_db(manga_count=0, chapters=0)
+    try:
+        from PIL import Image
+        from reader import MangaReader
+
+        tmp = tempfile.mkdtemp(prefix="rmm_reader_retrans_")
+        raw_dir = os.path.join(tmp, "raw")
+        trans_dir = os.path.join(tmp, "trans")
+        os.makedirs(raw_dir, exist_ok=True)
+        os.makedirs(trans_dir, exist_ok=True)
+        raw_p = os.path.join(raw_dir, "001.jpg")
+        trans_p = os.path.join(trans_dir, "001.jpg")
+        Image.new("RGB", (40, 40), (255, 255, 255)).save(raw_p)
+        Image.new("RGB", (40, 40), (240, 240, 240)).save(trans_p)
+
+        reader = MangaReader(trans_dir, raw_path=raw_dir, trans_path=trans_dir, chapter_title="T")
+        try:
+            src, dst = reader._resolve_current_retranslate_paths()
+            assert os.path.normpath(src) == os.path.normpath(raw_p)
+            assert os.path.normpath(dst) == os.path.normpath(trans_p)
+
+            reader.toggle_mode()
+            assert reader.current_mode == "raw"
+            src2, dst2 = reader._resolve_current_retranslate_paths()
+            assert os.path.normpath(src2) == os.path.normpath(raw_p)
+            assert os.path.normpath(dst2) == os.path.normpath(trans_p)
+        finally:
+            reader.close()
+    finally:
+        _cleanup()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

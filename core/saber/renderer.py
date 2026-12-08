@@ -597,7 +597,7 @@ def get_font(font_family_relative_path=constants.DEFAULT_FONT_RELATIVE_PATH, fon
 
 def calculate_auto_font_size(text, bubble_width, bubble_height, text_direction='vertical',
                              font_family_relative_path=constants.DEFAULT_FONT_RELATIVE_PATH,
-                             min_size=12, max_size=80, padding_ratio=1.0):
+                             min_size=12, max_size=80, padding_ratio=0.92):
     """
     使用二分法计算最佳字体大小。
     
@@ -622,10 +622,7 @@ def calculate_auto_font_size(text, bubble_width, bubble_height, text_direction='
         return constants.DEFAULT_FONT_SIZE
     
     c_w = 1.0
-    l_h = 1.05
-
-    if text_direction == 'vertical':
-        W, H = H, W
+    l_h = 1.12
 
     low = min_size
     high = max_size
@@ -657,7 +654,7 @@ def calculate_auto_font_size(text, bubble_width, bubble_height, text_direction='
                 lines_needed = max(lines_needed, num_paragraphs)
                 total_height_needed = lines_needed * mid * l_h
                 fits = total_height_needed <= H
-            else: # vertical
+            else: # vertical: 列高受 H (bubble_height) 约束，列数总宽受 W (bubble_width) 约束
                 chars_per_column = max(1, int(H / avg_char_height)) if avg_char_height > 0 else N
                 # 考虑换行符：每个段落至少占一列
                 columns_needed = 0

@@ -2,11 +2,52 @@ import re
 import os
 import json
 from collections import OrderedDict
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QApplication, QComboBox, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene,
+                               QGraphicsPixmapItem, QApplication, QComboBox, QHBoxLayout,
+                               QLabel, QPushButton, QMessageBox)
 from PySide6.QtGui import QPixmap, Qt, QWheelEvent, QMouseEvent, QKeyEvent, QPainter
-from PySide6.QtCore import Signal, QPoint, QTimer, QEvent, QRectF
+from PySide6.QtCore import Signal, QPoint, QTimer, QEvent, QRectF, QThread
 
 from core.database import db
+from app.services.translation_state import STATE_FILE_NAME, iter_raw_images, load_page_states, save_page_states
+
+
+class _SinglePageRetranslateThread(QThread):
+    """阅读器后台单页重翻线程：不阻塞看图，完成后更新页状态清单并通知刷新。"""
+
+    done_signal = Signal(bool, str, int)   # ok, dst_path, failed_bubbles
+
+    def __init__(self, src_path: str, dst_path: str, glossary: str = "", parent=None):
+        super().__init__(parent)
+        self.src_path = src_path
+        self.dst_path = dst_path
+        self.glossary = glossary or ""
+
+    def run(self):
+        stats = {}
+        try:
+            os.makedirs(os.path.dirname(self.dst_path), exist_ok=True)
+            from core.saber.pipeline import SaberPipeline
+            pipeline = SaberPipeline()
+            ok = pipeline.process_image(self.src_path, self.dst_path,
+                                        glossary=self.glossary, stats=stats)
+            failed_bubbles = int(stats.get("failed_bubbles") or 0)
+            state_path = os.path.join(os.path.dirname(self.dst_path), STATE_FILE_NAME)
+            states = load_page_states(state_path) or {}
+            img_name = os.path.basename(self.dst_path)
+            status = "ok" if (ok and failed_bubbles == 0 and os.path.isfile(self.dst_path)) else (
+                "partial" if ok else "failed")
+            import time as _time
+            states[img_name] = {
+                "status": status, "attempts": 1,
+                "failed_bubbles": failed_bubbles, "updated": _time.time(),
+            }
+            save_page_states(state_path, states)
+            self.done_signal.emit(bool(ok and os.path.isfile(self.dst_path)), self.dst_path, failed_bubbles)
+        except Exception as err:      # noqa: BLE001
+            import logging
+            logging.getLogger("MangaReader").error("单页重翻失败: %s", err, exc_info=True)
+            self.done_signal.emit(False, self.dst_path, -1)
 
 class PageCache:
     """按 (路径, mtime) 缓存 QPixmap：翻页/拼页/来回翻不再重复解码大图。"""
@@ -77,7 +118,7 @@ class ReaderView(QGraphicsView):
 class MangaReader(QWidget):
     finished_reading = Signal()
 
-    def __init__(self, images_or_dir, parent=None, raw_path=None, trans_path=None, chapter_title=None):
+    def __init__(self, images_or_dir, parent=None, raw_path=None, trans_path=None, chapter_title=None, glossary=""):
         super().__init__(parent)
         self.setWindowFlag(Qt.Window) # 确保作为独立窗口浮动
 
@@ -90,6 +131,8 @@ class MangaReader(QWidget):
         self.raw_path = raw_path
         self.trans_path = trans_path
         self.chapter_title = chapter_title or ""
+        self.glossary = glossary or ""
+        self._retrans_thread = None
         
         # 确定当前模式和图片列表
         if isinstance(images_or_dir, list):
@@ -140,6 +183,13 @@ class MangaReader(QWidget):
         self.btn_merge_cancel = QPushButton("取消拼页")
         self.btn_merge_cancel.setFocusPolicy(Qt.NoFocus)
         self.btn_merge_cancel.clicked.connect(self.cancel_merge)
+
+        self.btn_retranslate = QPushButton("🔄 重翻当前页")
+        self.btn_retranslate.setFocusPolicy(Qt.NoFocus)
+        self.btn_retranslate.setToolTip("仅重新翻译当前这一页并立即刷新（快捷键 R）")
+        self.btn_retranslate.clicked.connect(self.retranslate_current_page)
+        if not self.raw_path:
+            self.btn_retranslate.setEnabled(False)
         
         self.lbl_mode = QLabel(f"当前: {'熟肉' if self.current_mode == 'trans' else '生肉'}")
         self.lbl_mode.setStyleSheet("font-weight: bold; color: #333;")
@@ -149,6 +199,7 @@ class MangaReader(QWidget):
         top_layout.addWidget(self.btn_merge_prev)
         top_layout.addWidget(self.btn_merge_next)
         top_layout.addWidget(self.btn_merge_cancel)
+        top_layout.addWidget(self.btn_retranslate)
         top_layout.addStretch()
         top_layout.addWidget(self.lbl_mode)
         
@@ -306,6 +357,74 @@ class MangaReader(QWidget):
         self.update_page_combo()
         self.load_image()
 
+    def _resolve_current_retranslate_paths(self):
+        """解析当前显示页对应的 (生肉原图路径, 熟肉目标路径)。"""
+        if not (0 <= self.current_index < len(self.images)) or not self.raw_path:
+            return None, None
+        current_file = self.images[self.current_index]
+        img_name = os.path.basename(current_file)
+        if self.current_mode == "raw":
+            src_path = current_file
+        else:
+            candidate = os.path.join(self.raw_path, img_name)
+            if os.path.isfile(candidate):
+                src_path = candidate
+            else:
+                matches = [p for p in iter_raw_images(self.raw_path)
+                           if os.path.basename(p).casefold() == img_name.casefold()]
+                src_path = matches[0] if matches else None
+        if not src_path or not os.path.isfile(src_path):
+            return None, None
+
+        trans_dir = self.trans_path
+        if not trans_dir:
+            parent = os.path.dirname(self.raw_path)
+            base = os.path.basename(self.raw_path)
+            out_root = parent if os.path.basename(parent) == base else self.raw_path
+            trans_dir = os.path.join(out_root, f"Trans_{base}")
+            self.trans_path = trans_dir
+        return src_path, os.path.join(trans_dir, os.path.basename(src_path))
+
+    def retranslate_current_page(self):
+        """后台重新翻译当前页并在完成后立刻刷新显示。"""
+        if self._retrans_thread is not None and self._retrans_thread.isRunning():
+            return
+        src_path, dst_path = self._resolve_current_retranslate_paths()
+        if not src_path or not dst_path:
+            QMessageBox.warning(self, "提示", "找不到当前页对应的生肉原图，无法重翻。")
+            return
+        self.btn_retranslate.setEnabled(False)
+        self.btn_retranslate.setText("⏳ 重翻中...")
+        thread = _SinglePageRetranslateThread(src_path, dst_path, glossary=self.glossary, parent=self)
+        thread.done_signal.connect(self._on_retranslate_done)
+        self._retrans_thread = thread
+        thread.start()
+
+    def _on_retranslate_done(self, ok: bool, dst_path: str, failed_bubbles: int):
+        self.btn_retranslate.setEnabled(True)
+        self.btn_retranslate.setText("🔄 重翻当前页")
+        if not ok:
+            QMessageBox.warning(self, "重翻失败", "当前页重新翻译失败，请检查翻译 API 配置或网络状态。")
+            return
+        _page_cache.clear()
+        if self.current_mode == "raw" and self.trans_path and os.path.isdir(self.trans_path):
+            new_images = self._load_images_from_dir(self.trans_path)
+            if new_images:
+                target_name = os.path.basename(dst_path).casefold()
+                idx = next((i for i, p in enumerate(new_images)
+                            if os.path.basename(p).casefold() == target_name),
+                           min(self.current_index, len(new_images) - 1))
+                self.images = new_images
+                self.current_mode = "trans"
+                self.current_index = idx
+                self.lbl_mode.setText("当前: 熟肉")
+                self.update_page_combo()
+        self.load_image()
+        if failed_bubbles > 0:
+            self.lbl_mode.setText(f"当前: 熟肉（有 {failed_bubbles} 个气泡未翻出）")
+        else:
+            self.lbl_mode.setText("当前: 熟肉（已重翻）")
+
     def merge_with_prev(self):
         if len(self.images) <= 1:
             self.merge_mode = None
@@ -454,5 +573,7 @@ class MangaReader(QWidget):
             self.merge_with_next()
         elif event.key() == Qt.Key_3:
             self.cancel_merge()
+        elif event.key() == Qt.Key_R:
+            self.retranslate_current_page()
         else:
             super().keyPressEvent(event)

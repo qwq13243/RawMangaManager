@@ -83,6 +83,8 @@ _CHECKS = (
     ("saber_base_url", str, "https://api.siliconflow.cn/v1"),
     ("saber_model_name", str, "Qwen/Qwen2.5-7B-Instruct"),
     ("saber_model_list", list, []),
+    ("saber_detector_model", str, "default"),    # default(DBNet 精确掩膜) / rtdetr(RT-DETR 极速气泡)
+    ("saber_detect_size", int, 1536),            # DBNet 检测分辨率 (1024 / 1536 / 2048)
     ("saber_detect_expand_global", int, 0),
     ("saber_detect_expand_top", int, 0),
     ("saber_detect_expand_bottom", int, 0),

@@ -169,7 +169,29 @@ class SettingsDialog(QDialog):
         # --- Page 3: 检测设置 ---
         page_detect = QWidget()
         form_detect = QFormLayout(page_detect)
-        
+
+        # 检测模型 & 分辨率
+        self.detector_combo = QComboBox()
+        self.detector_combo.addItem("DBNet（默认 · 精确文字掩膜）", "default")
+        self.detector_combo.addItem("RT-DETR（极速漫画气泡 · 推荐）", "rtdetr")
+        cur_det = db.get_setting('saber_detector_model', 'default')
+        det_idx = self.detector_combo.findData(cur_det)
+        self.detector_combo.setCurrentIndex(det_idx if det_idx >= 0 else 0)
+        form_detect.addRow("气泡检测模型", self.detector_combo)
+
+        self.detect_size_combo = QComboBox()
+        self.detect_size_combo.addItem("1024 px（极速）", 1024)
+        self.detect_size_combo.addItem("1536 px（均衡 · 默认）", 1536)
+        self.detect_size_combo.addItem("2048 px（高精 · 小字更准）", 2048)
+        cur_size = int(db.get_setting('saber_detect_size', '1536'))
+        size_idx = self.detect_size_combo.findData(cur_size)
+        self.detect_size_combo.setCurrentIndex(size_idx if size_idx >= 0 else 1)
+        form_detect.addRow("DBNet 检测分辨率", self.detect_size_combo)
+        form_detect.addRow(QLabel("<span style='color:gray; font-size:10px;'>"
+                                  "RT-DETR 速度约快 2 倍且直接识别气泡/无框文字；DBNet 支持像素级文字掩膜并可调分辨率</span>"))
+        self.detector_combo.currentIndexChanged.connect(self._on_detector_changed)
+        self._on_detector_changed()
+
         # Global Expand
         self.spin_expand_global = QSpinBox()
         self.spin_expand_global.setRange(0, 50)
@@ -276,6 +298,10 @@ class SettingsDialog(QDialog):
         if checked and self.spin_rpm_limit.value() in (0, 60):
             self.spin_rpm_limit.setValue(10)
 
+    def _on_detector_changed(self):
+        is_dbnet = (self.detector_combo.currentData() == "default")
+        self.detect_size_combo.setEnabled(is_dbnet)
+
     def on_fetch_models(self):
         """拉取服务商支持的模型列表，填进下拉框。"""
         from core.saber.translator import list_models
@@ -364,6 +390,8 @@ class SettingsDialog(QDialog):
         db.set_setting("saber_render_font_max", str(self.spin_font_max.value()))
 
         # Detection
+        db.set_setting("saber_detector_model", str(self.detector_combo.currentData() or "default"))
+        db.set_setting("saber_detect_size", str(self.detect_size_combo.currentData() or 1536))
         db.set_setting("saber_detect_expand_global", str(self.spin_expand_global.value()))
         db.set_setting("saber_detect_expand_top", str(self.spin_expand_top.value()))
         db.set_setting("saber_detect_expand_bottom", str(self.spin_expand_bottom.value()))

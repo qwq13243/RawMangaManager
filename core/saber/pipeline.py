@@ -57,21 +57,23 @@ class SaberPipeline:
 
     # ---------------- 参数投影 ----------------
 
-    def build_stage_plan(self, *, target_language='zh', detector_key='default',
+    def build_stage_plan(self, *, target_language='zh', detector_key=None,
                          translator_key=None, api_key=None, model_name=None,
                          glossary="", enabled=("detect", "ocr", "translate", "mask", "render")):
         """把当前设置投影成 StagePlan（唯一读数据库的地方）。"""
         provider = translator_key or config.model_provider
+        det_key = detector_key or config.detector_model
         return StagePlan(
             detect=DetectPlan(
-                model_key=detector_key,
+                model_key=det_key,
+                detect_size=config.detect_size,
                 expand_global=config.detect_expand_global,
                 expand_top=config.detect_expand_top,
                 expand_bottom=config.detect_expand_bottom,
                 expand_left=config.detect_expand_left,
                 expand_right=config.detect_expand_right,
             ),
-            ocr=OcrPlan(model_key=detector_key),
+            ocr=OcrPlan(model_key=det_key),
             mask=MaskPlan(use_lama=bool(config.use_lama),
                           dilate_size=config.mask_dilate_size,
                           box_expand_ratio=config.mask_box_expand_ratio),
@@ -94,7 +96,7 @@ class SaberPipeline:
 
     def process_image(self, image_path, output_path,
                       target_language='zh',
-                      detector_key='default',
+                      detector_key=None,
                       translator_key=None, # e.g. 'siliconflow'
                       api_key=None,
                       model_name=None,
@@ -142,7 +144,7 @@ class SaberPipeline:
 
     def process_chapter_batch(self, page_pairs, *,
                               target_language='zh',
-                              detector_key='default',
+                              detector_key=None,
                               translator_key=None,
                               api_key=None,
                               model_name=None,

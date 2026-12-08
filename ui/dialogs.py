@@ -384,7 +384,14 @@ class DetailDialog(QDialog):
         
         # [修改] 传递 raw_dir 和 trans_dir 给阅读器，支持中键切换
         # 如果 raw_dir 是旧结构（包含 Trans 子目录），阅读器加载时会自动过滤，或者我们在这里传好路径
-        self.reader = MangaReader(target_dir, parent=None, raw_path=raw_dir, trans_path=trans_dir, chapter_title=f"{ch_str} - {orig_title}")
+        glossary = ""
+        try:
+            if 'glossary' in self.manga_info.keys():
+                glossary = self.manga_info['glossary'] or ""
+        except Exception:      # noqa: BLE001
+            glossary = ""
+        self.reader = MangaReader(target_dir, parent=None, raw_path=raw_dir, trans_path=trans_dir,
+                                  chapter_title=f"{ch_str} - {orig_title}", glossary=glossary)
         self.reader.finished_reading.connect(lambda: self.on_reading_finished(cap_id))
         self.reader.show()
         

@@ -116,39 +116,60 @@ def _assemble_batch_prompt(text_list, prompt_template=None):
         
     return prompt
 
+# 兼容常见大模型变体标记：<|1|>、<|1>|、<｜1｜>、<| 1 |> 等
+_BATCH_TAG_RE = re.compile(r"<[|｜]\s*(\d+)\s*(?:[|｜]>|>[|｜])")
+
+
+def _clean_translated_item(text: str) -> str:
+    """清理单条译文中可能残留的 <|n|> / <|n>| 标记，并防止串行漏切导致整段多气泡灌入同一气泡。"""
+    if not text:
+        return ""
+    cleaned = str(text).strip()
+    # 若开头残留任何批次标记，直接剥离
+    cleaned = re.sub(r"^(?:<[|｜]\s*\d+\s*(?:[|｜]>|>[|｜])\s*)+", "", cleaned).strip()
+    # 若正文中意外出现后续标记（如整批未切开），截断到下一个标记前，绝不把别的气泡灌进当前气泡
+    next_tag = _BATCH_TAG_RE.search(cleaned)
+    if next_tag:
+        cleaned = cleaned[:next_tag.start()].strip()
+    return cleaned
+
+
 def _parse_batch_response(response_text, expected_count):
     """
-    解析 LLM 返回的 <|n|> 格式文本。
+    解析 LLM 返回的 <|n|> 格式文本（兼容 <|n>| / <｜n｜> 等常见模型笔误变体）。
     """
     results = {}
-    
-    # 尝试匹配 <|n|>content
-    pattern = r"<\|(\d+)\|>(.*?)(?=(?:<\|\d+\|>|$))"
-    matches = re.findall(pattern, response_text, re.DOTALL)
-    
-    for idx_str, content in matches:
+    text = str(response_text or "")
+
+    # 1. 按容错正则切分所有 <|n|> / <|n>| 标记
+    matches = list(_BATCH_TAG_RE.finditer(text))
+    for i, match in enumerate(matches):
         try:
-            idx = int(idx_str)
-            results[idx] = content.strip()
+            idx = int(match.group(1))
         except ValueError:
-            pass
-            
-    # 如果解析失败或者数量不对，尝试备用解析 (简单按行)
+            continue
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        content = _clean_translated_item(text[start:end])
+        if 0 <= idx < expected_count and content:
+            results[idx] = content
+
+    # 2. 如果标记解析数量不足，尝试按行兜底（仅当非空行数精确匹配时使用）
     if len(results) < expected_count:
         logger.warning(f"批量翻译解析数量不足 ({len(results)}/{expected_count})，尝试备用解析...")
-        lines = [l.strip() for l in response_text.split('\n') if l.strip()]
-        # 简单的启发式：如果行数接近，直接按顺序
+        lines = [l.strip() for l in text.split('\n') if l.strip()]
         if len(lines) == expected_count:
             for i, line in enumerate(lines):
-                # 去除可能的标记
-                clean_line = re.sub(r"^<\|\d+\|>", "", line).strip()
-                results[i] = clean_line
-                
-    # 填充缺失的索引
+                if i not in results:
+                    clean_line = _clean_translated_item(line)
+                    if clean_line:
+                        results[i] = clean_line
+
+    # 3. 填充缺失的索引
     final_list = []
     for i in range(expected_count):
         final_list.append(results.get(i, "【翻译失败】"))
-        
+
     return final_list
 
 def _is_failed_result(text) -> bool:
@@ -199,14 +220,15 @@ def translate_batch_text(text_list, target_language, model_provider,
     # 但我们需要确保 translate_single_text 不会对其进行额外的 JSON 解析干扰（除非我们明确想要 JSON）
     # 这里的 batch_prompt 已经是构造好的用户消息
     
-    # 构造一个新的 prompt_content (system prompt) 来强调格式
-    system_prompt = prompt_content or constants.DEFAULT_PROMPT
+    # 构造基础 system prompt（单条重试用，不带 <|n|> 批量格式要求，防止模型乱加标记）
+    base_system_prompt = prompt_content or constants.DEFAULT_PROMPT
     
     # 动态注入术语表
     if glossary and glossary.strip():
-        system_prompt += f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
+        base_system_prompt += f"\n\n以下是本漫画的专用术语表（只有中文）：\n{glossary.strip()}\n请在翻译时自行判断日文原文与这些中文术语的对应关系，并强制使用术语表中的中文进行翻译。"
     
-    system_prompt += "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
+    system_prompt = base_system_prompt + "\n重要：请严格按照 <|n|> 格式直接输出译文，不要包含思考过程或其他解释性文字。"
+    single_system_prompt = base_system_prompt + "\n重要：只输出最终中文译文，不要输出编号标记、思考过程或解释。"
 
     if os.environ.get("MANGA_PROMPT_DEBUG", "0") == "1":
         logger.info("=== SYSTEM PROMPT BEGIN ===\n" + system_prompt + "\n=== SYSTEM PROMPT END ===")
@@ -286,14 +308,20 @@ def translate_batch_text(text_list, target_language, model_provider,
                     model_provider,
                     api_key,
                     model_name,
-                    prompt_content=system_prompt,
+                    prompt_content=single_system_prompt,
                     use_json_format=False,
                     custom_base_url=custom_base_url,
                     rpm_limit_translation=rpm_limit_translation,
                     max_retries=max(1, int(max_retries)),
                 )
-                if not _is_failed_result(single):
-                    final_output[valid_indices[pos]] = str(single).strip()
+                if _is_failed_result(single):
+                    continue
+                if len(_BATCH_TAG_RE.findall(str(single))) >= 2:
+                    logger.warning("单条重试返回了多条编号标签（疑似串台），放弃本次结果")
+                    continue
+                cleaned_single = _clean_translated_item(single)
+                if not _is_failed_result(cleaned_single):
+                    final_output[valid_indices[pos]] = cleaned_single
                     recovered += 1
         logger.info("第 %d 轮逐条重试完成：恢复 %d 条", attempt, recovered)
         if recovered == 0:
@@ -309,9 +337,9 @@ def translate_batch_text(text_list, target_language, model_provider,
 
 
 class _IncrementalBatchParser:
-    """增量解析流式输出的 <|n|> 文本：一旦看到下一个标记 <|m|>，立即产出已完整接收的条目。"""
+    """增量解析流式输出的 <|n|> 文本（兼容 <|n>| / <｜n｜> 等变体）：一旦看到下一个标记，立即产出完整条目。"""
 
-    _TAG_RE = re.compile(r"<\|(\d+)\|>")
+    _TAG_RE = _BATCH_TAG_RE
 
     def __init__(self, expected_count: int):
         self.expected_count = expected_count
@@ -331,10 +359,11 @@ class _IncrementalBatchParser:
             idx = int(matches[i].group(1))
             if idx in self.emitted or not (0 <= idx < self.expected_count):
                 continue
-            text = self.buffer[matches[i].end():matches[i + 1].start()].strip()
-            self.results[idx] = text
-            self.emitted.add(idx)
-            ready.append((idx, text))
+            text = _clean_translated_item(self.buffer[matches[i].end():matches[i + 1].start()])
+            if text:
+                self.results[idx] = text
+                self.emitted.add(idx)
+                ready.append((idx, text))
         return ready
 
     def finish(self):
@@ -345,10 +374,11 @@ class _IncrementalBatchParser:
             last = matches[-1]
             idx = int(last.group(1))
             if idx not in self.emitted and 0 <= idx < self.expected_count:
-                text = self.buffer[last.end():].strip()
-                self.results[idx] = text
-                self.emitted.add(idx)
-                ready.append((idx, text))
+                text = _clean_translated_item(self.buffer[last.end():])
+                if text:
+                    self.results[idx] = text
+                    self.emitted.add(idx)
+                    ready.append((idx, text))
         if len(self.results) < self.expected_count and self.buffer.strip():
             fallback = _parse_batch_response(self.buffer, self.expected_count)
             for idx, text in enumerate(fallback):

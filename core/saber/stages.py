@@ -27,6 +27,7 @@ HOOK_POINTS = ("before_detect", "after_ocr", "before_translate", "after_translat
 @dataclass
 class DetectPlan:
     model_key: str = "default"
+    detect_size: int = 1536
     expand_global: int = 0
     expand_top: int = 0
     expand_bottom: int = 0

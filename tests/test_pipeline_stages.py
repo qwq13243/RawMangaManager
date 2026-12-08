@@ -350,6 +350,39 @@ def test_process_chapter_batch_merges_multiple_pages_into_one_api_call():
         assert stats["bubbles"] == 2 and stats["failed_bubbles"] == 0 and stats["translated_ok"] == 2
 
 
+def test_detect_preserves_tight_ocr_xyxy_when_expanding():
+    from core.saber.stages import DetectPlan
+    seen_sizes = []
+
+    class _SizeCheckOcr:
+        def recognize_batch(self, crops):
+            for c in crops:
+                seen_sizes.append(c.size)
+            return ["テスト" for _ in crops]
+
+    block = _Block((50, 50, 100, 150))  # 50x100
+    plan = StagePlan(detect=DetectPlan(expand_global=40), enabled=("detect", "ocr"))
+    runner = PipelineRunner([
+        stages_impl.DetectStage(_StubDetector([block])),
+        stages_impl.OcrStage(_SizeCheckOcr()),
+    ])
+    ctx = PageContext(image=Image.new("RGB", (300, 300), (255, 255, 255)))
+    ctx = runner.run_page(ctx, plan)
+    assert ctx.ok
+    assert block.xyxy == (40, 30, 110, 170), f"渲染/抹字框应扩展 40%，实际 {block.xyxy}"
+    assert block.ocr_xyxy == (50, 50, 100, 150), f"OCR 紧凑框应保留原尺寸，实际 {block.ocr_xyxy}"
+    assert seen_sizes == [(54, 104)], f"OCR 裁剪应紧贴原框 +2px 边距，实际 {seen_sizes}"
+
+
+def test_vertical_auto_font_size_respects_narrow_bubble_width():
+    from core.saber.renderer import calculate_auto_font_size
+
+    # 狭长竖排气泡（宽 60，高 240），旧代码把 W/H 互换会算出严重超框的大字号
+    text = "因为从出生起就不在所以我也没办法"
+    size = calculate_auto_font_size(text, bubble_width=60, bubble_height=240, text_direction="vertical")
+    assert 12 <= size <= 28, f"狭长竖排气泡字号应适配宽度 60px，实际 {size}"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

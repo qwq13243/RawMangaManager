@@ -59,7 +59,14 @@ class DetectStage:
         logger.info("Detecting bubbles...")
         det_result = ctx.cache.get("det_result")
         if det_result is None:
-            det_result = self.detector.detect(ctx.image)
+            if hasattr(self.detector, "detect_with_plan"):
+                det_result = self.detector.detect_with_plan(
+                    ctx.image,
+                    model_key=plan.detect.model_key,
+                    detect_size=plan.detect.detect_size,
+                )
+            else:
+                det_result = self.detector.detect(ctx.image)
             ctx.cache["det_result"] = det_result
         blocks = list(getattr(det_result, "blocks", []) or [])
         ctx.det_mask = getattr(det_result, "mask", None)
@@ -72,6 +79,9 @@ class DetectStage:
 
         im_w, im_h = ctx.image.size
         coords = [block.xyxy for block in blocks]
+        # 保留扩展前的紧凑框供 OCR 裁剪，避免整体扩展带入气泡边框或相邻行文字
+        for block, raw_box in zip(blocks, coords):
+            block.ocr_xyxy = tuple(raw_box)
         expanded = expand_coordinates(
             coords, im_w, im_h,
             expand_ratio=plan.detect.expand_global,
@@ -98,14 +108,25 @@ class OcrStage:
     def run(self, ctx: PageContext, plan: StagePlan) -> PageContext:
         valid_blocks = []
         crops = []
+        im_w, im_h = ctx.image.size
         for block in ctx.blocks:
-            x1, y1, x2, y2 = block.xyxy
+            tight_box = getattr(block, "ocr_xyxy", None)
+            x1, y1, x2, y2 = tight_box if tight_box is not None else block.xyxy
             if x2 <= x1 or y2 <= y1:
                 block.original_text = ""
                 block.text = ""
                 continue
+            pad = 2 if tight_box is not None else 0
+            cx1 = max(0, int(x1) - pad)
+            cy1 = max(0, int(y1) - pad)
+            cx2 = min(im_w, int(x2) + pad)
+            cy2 = min(im_h, int(y2) + pad)
+            if cx2 <= cx1 or cy2 <= cy1:
+                block.original_text = ""
+                block.text = ""
+                continue
             valid_blocks.append(block)
-            crops.append(ctx.image.crop((x1, y1, x2, y2)))
+            crops.append(ctx.image.crop((cx1, cy1, cx2, cy2)))
 
         if crops:
             if hasattr(self.ocr, "recognize_batch"):

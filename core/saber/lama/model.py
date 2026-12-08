@@ -498,6 +498,7 @@ class LamaFourier(nn.Module):
 
 _lama_model_instance = None
 _lama_model_device = None
+_lama_seen_gpu_shapes = set()
 
 def is_lama_mpe_available():
     model_path = resource_path("models/lama/inpainting_lama_mpe.ckpt")
@@ -620,11 +621,17 @@ def inpaint_with_lama_mpe(image_np, mask_np, disable_resize=False):
         return None
 
     try:
+        padded_shape = (int(img.shape[2]), int(img.shape[3]))
+        if device.type == "cuda" and padded_shape not in _lama_seen_gpu_shapes:
+            logger.info("LaMa 首次处理分辨率 %dx%d，GPU 正在编译缓存算子（仅首次稍慢，后续约 0.3s）...",
+                        padded_shape[1], padded_shape[0])
         with torch.no_grad():
             # MPE logic if needed
             rel_pos, direct = None, None
             # prediction = model(img, mask, rel_pos, direct)
             prediction = _run_lama_inference(model, img, mask, rel_pos, direct)
+        if device.type == "cuda":
+            _lama_seen_gpu_shapes.add(padded_shape)
             
             # Debug check for black image
             if prediction.max() <= 0:

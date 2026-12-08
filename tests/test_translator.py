@@ -418,6 +418,34 @@ def test_translate_batch_stream_emits_items_incrementally():
     assert result == ["早上好", "你好啊", "再见"]
 
 
+def test_batch_parser_handles_swapped_and_fullwidth_tags():
+    from core.saber.translator import _IncrementalBatchParser, _parse_batch_response
+
+    raw = "<|0>|嗯，因为从出生起就不在\n<｜1｜>母亲说想三个人一起生活\n<| 2 |>这样啊……"
+    parsed = _parse_batch_response(raw, 3)
+    assert parsed == ["嗯，因为从出生起就不在", "母亲说想三个人一起生活", "这样啊……"], \
+        f"变体编号标签应能正确解析并清除：{parsed!r}"
+
+    emitted = []
+    inc = _IncrementalBatchParser(3)
+    for ch in raw:
+        emitted.extend(inc.feed(ch))
+    emitted.extend(inc.finish())
+    assert emitted == [
+        (0, "嗯，因为从出生起就不在"),
+        (1, "母亲说想三个人一起生活"),
+        (2, "这样啊……"),
+    ], f"流式解析器应兼容 <|n>| / 全角标签：{emitted!r}"
+
+
+def test_clean_translated_item_strips_leaked_multi_bubble_dump():
+    from core.saber.translator import _clean_translated_item
+
+    leaked = "<|6>|那我就先告辞了\n<|7>|啊，好的，多谢\n<|8>|说起来"
+    assert _clean_translated_item(leaked) == "那我就先告辞了"
+    assert _clean_translated_item("<|12>|单独一条") == "单独一条"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
