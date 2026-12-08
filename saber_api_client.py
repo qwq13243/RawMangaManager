@@ -327,6 +327,8 @@ class TranslationWorker(JobThread):
                     completed = (not ctx.cancelled) and (ok_pages == total_imgs)
                     db.repos.chapters.set_media_state(
                         cap_id,
+                        downloaded=1,
+                        downloaded_pages=total_imgs,
                         translated=int(completed),
                         translated_pages=ok_pages,
                         total=total_imgs,

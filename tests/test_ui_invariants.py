@@ -1466,9 +1466,10 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
             name = f"{i:04d}.jpg"
             open(os.path.join(chapter_dir, name), "wb").write(b"raw")
             open(os.path.join(trans_dir, name), "wb").write(b"old-trans")
+        # 模拟本地导入旧章节（page_total=0, page_downloaded=0, is_downloaded=1, is_translated=1）
         db.repos.chapters.set_media_state(
             cap_id, local_path=chapter_dir, downloaded=1,
-            total=5, downloaded_pages=5, translated=1, translated_pages=5,
+            total=0, downloaded_pages=0, translated=1, translated_pages=5,
         )
 
         # 第 1 次：强制重翻，翻完 2 页后在第 3 页时点击取消
@@ -1499,15 +1500,17 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
 
         assert seen_run1 == ["0001.jpg", "0002.jpg", "0003.jpg"], f"应在 0003.jpg 立刻中止: {seen_run1}"
 
-        # 检查数据库与磁盘状态：is_translated 必须已变为 0，页数为 2/5，且 .translate_state.json 无空壳条目
+        # 检查数据库与磁盘状态：is_translated 必须已变为 0，页数为 2/5，且 is_downloaded/page_downloaded 不能丢！
         row = db.get_chapter_by_id(cap_id)
+        assert int(row["is_downloaded"]) == 1, f"取消后 DB is_downloaded 应保持 1，实际 {row['is_downloaded']}"
+        assert int(row["page_downloaded"]) == 5, f"取消后 DB page_downloaded 应同步为 5，实际 {row['page_downloaded']}"
         assert int(row["is_translated"]) == 0, f"取消后 DB is_translated 应为 0，实际 {row['is_translated']}"
         assert int(row["page_translated"]) == 2, f"取消后 DB page_translated 应为 2，实际 {row['page_translated']}"
         state_path = os.path.join(trans_dir, STATE_FILE_NAME)
         st = json.load(open(state_path, encoding="utf-8"))
         assert set(st.keys()) == {"0001.jpg", "0002.jpg"}, f"未处理页不应写入空壳状态: {st}"
 
-        # 检查 DetailDialog 再次点击「翻译选中」：不应弹重翻确认，不应带 force_retranslate
+        # 检查 DetailDialog 再次点击「翻译选中」：必须仍显示 [下:✅|翻:⬜] (2/5)，且可正常续翻
         dialog = _isolate_dialog(DetailDialog(ids[0]))
         _app.processEvents()
         dialog.load_chapters()
@@ -1518,6 +1521,7 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
                 target_item = it
                 break
         assert target_item is not None
+        assert "[下:✅|翻:⬜]" in target_item.text(), f"本地导入章节取消后不能丢失下载勾选: {target_item.text()}"
         assert "(2/5)" in target_item.text(), f"界面应显示断点进度 (2/5)，实际: {target_item.text()}"
         target_item.setCheckState(Qt.Checked)
 
@@ -1528,6 +1532,7 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
             {"tasks": tasks, "retrans": set(force_retranslate_ids or ())}
         )
         dialog.translate_selected()
+        assert len(captured.get("tasks") or []) == 1, f"取消后点击翻译选中必须仍能选中该章继续翻: {captured}"
         assert not confirm_called, "断点续翻绝不应再弹出重新翻译确认框"
         assert cap_id not in captured["retrans"], f"半翻章节绝不应再次标记 force_retranslate: {captured}"
 

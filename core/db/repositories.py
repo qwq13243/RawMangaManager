@@ -298,6 +298,8 @@ class ChapterRepo:
 
     def add_local(self, manga_id: int, chapter_str: str, title_original: str, local_path: str,
                   source_site: str = "local") -> int:
+        from .schema import _count_images
+        raw_count, _trans_count = _count_images(local_path)
         with self.db.transaction() as cursor:
             row = cursor.execute("SELECT COUNT(*), COALESCE(MIN(chapter_num), 0) FROM chapters "
                                  "WHERE manga_id=?", (int(manga_id),)).fetchone()
@@ -307,9 +309,10 @@ class ChapterRepo:
             cursor.execute(
                 """INSERT INTO chapters
                    (manga_id, chapter_num, chapter_str, title_original, url, dl_url,
-                    source_site, is_downloaded, local_path)
-                   VALUES (?, ?, ?, ?, '', '', ?, 1, ?)""",
-                (int(manga_id), number, chapter_str, title_original, source_site, local_path))
+                    source_site, is_downloaded, local_path, page_total, page_downloaded)
+                   VALUES (?, ?, ?, ?, '', '', ?, 1, ?, ?, ?)""",
+                (int(manga_id), number, chapter_str, title_original, source_site,
+                 local_path, int(raw_count), int(raw_count)))
             return int(cursor.lastrowid)
 
     def sync_media_state(self, manga_id: int, state_by_chapter: Dict[int, tuple]) -> int:

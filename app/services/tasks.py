@@ -119,8 +119,9 @@ class ChapterTask:
         return bool(self.has_files or self.has_chapter_dir)
 
     def is_partial(self) -> bool:
-        """知道总页数、但只下了一部分：还要继续补。"""
-        return bool(self.page_total) and self.page_downloaded < self.page_total
+        """知道总页数、但只下了一部分：还要继续补（磁盘实际生肉图数也计入，兼容本地导入章节旧库 page_downloaded=0）。"""
+        downloaded = max(self.page_downloaded, self.raw_images)
+        return bool(self.page_total) and downloaded < self.page_total
 
     def ready_to_translate(self) -> bool:
         return self.on_disk() and not self.is_partial() and (self.is_downloaded or self.raw_images > 0)
@@ -137,7 +138,7 @@ class ChapterTask:
         """
         if not self.is_downloaded or not self.on_disk():
             return False
-        if self.page_total and self.page_downloaded < self.page_total:
+        if self.is_partial():
             return False
         return True
 
