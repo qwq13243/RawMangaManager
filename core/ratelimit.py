@@ -9,18 +9,19 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
 
 class RateLimiter:
-    """令牌桶限流（线程安全）。rate<=0 表示不限流。"""
+    """滑动窗口限流（线程安全）。严格保证任意 60 秒内不超过 rate 次请求；rate<=0 表示不限流。"""
 
     def __init__(self, rate_per_minute: int = 0, burst: Optional[int] = None):
         self.rate = max(0, int(rate_per_minute or 0))
         self.burst = max(1, int(burst if burst is not None else max(1, self.rate)))
-        self._tokens = float(self.burst)
-        self._updated = time.monotonic()
+        self._window = 60.0
+        self._timestamps: deque[float] = deque()
         self._lock = threading.Lock()
 
     def acquire(self, timeout: Optional[float] = None) -> bool:
@@ -30,21 +31,26 @@ class RateLimiter:
         while True:
             with self._lock:
                 now = time.monotonic()
-                self._tokens = min(float(self.burst), self._tokens + (now - self._updated) * self.rate / 60.0)
-                self._updated = now
-                if self._tokens >= 1.0:
-                    self._tokens -= 1.0
+                cutoff = now - self._window
+                while self._timestamps and self._timestamps[0] <= cutoff:
+                    self._timestamps.popleft()
+                if len(self._timestamps) < self.rate:
+                    self._timestamps.append(now)
                     return True
-                wait = (1.0 - self._tokens) * 60.0 / self.rate
+                wait = self._timestamps[0] + self._window - now
             if deadline is not None and time.monotonic() + wait > deadline:
                 return False
-            time.sleep(min(wait, 1.0))
+            time.sleep(min(max(0.01, wait), 1.0))
 
     def reconfigure(self, rate_per_minute: int) -> None:
+        new_rate = max(0, int(rate_per_minute or 0))
         with self._lock:
-            self.rate = max(0, int(rate_per_minute or 0))
+            if new_rate == self.rate:
+                return
+            self.rate = new_rate
             self.burst = max(1, self.rate or 1)
-            self._tokens = float(self.burst)
+            if self.rate <= 0:
+                self._timestamps.clear()
 
 
 @dataclass(frozen=True)

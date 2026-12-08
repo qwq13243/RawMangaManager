@@ -356,6 +356,38 @@ def test_list_models_rejects_bad_url():
     assert models == [] and "http" in error
 
 
+def test_rate_limiter_sliding_window_and_reconfigure_preserves_state():
+    from core.ratelimit import RateLimiter
+    limiter = RateLimiter(2)
+    assert limiter.acquire(timeout=0.05) is True
+    assert limiter.acquire(timeout=0.05) is True
+    # 相同速率 reconfigure 不能重置已有窗口计数（旧实现这里有 bug 会放行所有请求）
+    limiter.reconfigure(2)
+    assert limiter.acquire(timeout=0.05) is False, "第 3 次请求应被 2 RPM 滑动窗口拦截"
+
+
+def test_batch_retry_merges_failed_items_into_single_call():
+    import core.saber.translator as module
+    calls = []
+
+    class _BatchRetryAdapter:
+        def translate_text(self, request, ctx):
+            calls.append(request.text)
+            if len(calls) == 1:
+                return "<|0|>你好\n"   # 故意漏掉 1 和 2
+            return "<|0|>世界\n<|1|>漫画"
+
+    spec = ProviderSpec(key="test-batch-merge", label="测试合并重试",
+                        capabilities=ProviderCapabilities(needs_api_key=False))
+    registry.register(spec, lambda s: _BatchRetryAdapter())
+    result = module.translate_batch_text(
+        ["a", "b", "c"], "zh", "test-batch-merge", api_key="k", model_name="m",
+        rpm_limit_translation=0, max_retries=1, item_retries=2, batch_retry=True,
+    )
+    assert result == ["你好", "世界", "漫画"]
+    assert len(calls) == 2, f"2 条失败项应合并为 1 次补发请求（共 2 次），实际 {len(calls)} 次"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

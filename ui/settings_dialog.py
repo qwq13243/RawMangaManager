@@ -120,6 +120,30 @@ class SettingsDialog(QDialog):
         self.cb_use_lama.setChecked(db.get_setting('saber_use_lama', '1') == '1')
         form_trans.addRow(self.cb_use_lama, QWidget())
 
+        # 低 RPM 限流适配（整章/跨页合并翻译 + 严格 RPM 上限控制）
+        rpm_row = QHBoxLayout()
+        self.cb_low_rpm_mode = QCheckBox("低 RPM 限流适配（跨页合并翻译）")
+        self.cb_low_rpm_mode.setChecked(db.get_setting('saber_low_rpm_mode', '0') == '1')
+        self.cb_low_rpm_mode.setToolTip(
+            "适用于每分钟请求次数较低但 token 额度充足的 API（如 10 RPM / 300k TPM）：\n"
+            "自动将多页气泡合并为极少次请求发送，并按右侧 RPM 上限严格平滑限流。"
+        )
+        self.spin_rpm_limit = QSpinBox()
+        self.spin_rpm_limit.setRange(0, 600)
+        self.spin_rpm_limit.setSpecialValueText("不限")
+        try:
+            rpm_val = int(db.get_setting('saber_rpm_limit', '60') or 60)
+        except (TypeError, ValueError):
+            rpm_val = 60
+        self.spin_rpm_limit.setValue(max(0, min(600, rpm_val)))
+        self.spin_rpm_limit.setToolTip("每分钟最大翻译 API 请求次数（0 表示不限）")
+        self.cb_low_rpm_mode.toggled.connect(self._on_low_rpm_toggled)
+        rpm_row.addWidget(self.cb_low_rpm_mode)
+        rpm_row.addWidget(QLabel("RPM上限:"))
+        rpm_row.addWidget(self.spin_rpm_limit)
+        rpm_row.addStretch()
+        form_trans.addRow("API 限流适配", rpm_row)
+
         # 翻译失败自动重试：批量里个别条目失败会逐条重试，整页有问题会整页重试
         retry_row = QHBoxLayout()
         self.spin_item_retries = QSpinBox(); self.spin_item_retries.setRange(0, 5)
@@ -247,6 +271,11 @@ class SettingsDialog(QDialog):
             return self.base_url_input.text().strip()
         return provider_registry.base_url_for(provider, self.base_url_input.text().strip())
 
+    def _on_low_rpm_toggled(self, checked):
+        """首次勾选低 RPM 适配且当前上限仍是默认值（60/0）时，自动预填 10 RPM。"""
+        if checked and self.spin_rpm_limit.value() in (0, 60):
+            self.spin_rpm_limit.setValue(10)
+
     def on_fetch_models(self):
         """拉取服务商支持的模型列表，填进下拉框。"""
         from core.saber.translator import list_models
@@ -322,6 +351,8 @@ class SettingsDialog(QDialog):
             models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
         db.set_setting("saber_model_list", json.dumps(models, ensure_ascii=False))
         db.set_setting("saber_use_lama", "1" if self.cb_use_lama.isChecked() else "0")
+        db.set_setting("saber_low_rpm_mode", "1" if self.cb_low_rpm_mode.isChecked() else "0")
+        db.set_setting("saber_rpm_limit", str(self.spin_rpm_limit.value()))
         db.set_setting("saber_translate_item_retries", str(self.spin_item_retries.value()))
         db.set_setting("saber_translate_page_retries", str(self.spin_page_retries.value()))
         # Base URL, RPM, Retry, Mode are no longer in UI, but keep existing values or defaults in DB

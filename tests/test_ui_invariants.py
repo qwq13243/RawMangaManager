@@ -683,7 +683,7 @@ def test_catchup_pipeline_starts_translating_on_first_downloaded_chapter():
 
 
 def test_settings_dialog_persists_download_concurrency():
-    """设置页提供图片下载并发数（默认 5），保存后下载策略立即读到新值。"""
+    """设置页提供图片下载并发数（默认 5）与低 RPM 限流适配开关，保存后立即生效。"""
     from core.sources.download import DownloadPolicy
     from ui.settings_dialog import SettingsDialog
 
@@ -692,9 +692,14 @@ def test_settings_dialog_persists_download_concurrency():
         db = get_db()
         dlg = SettingsDialog()
         assert dlg.spin_download_concurrency.value() == 5
+        assert dlg.cb_low_rpm_mode.isChecked() is False
         dlg.spin_download_concurrency.setValue(8)
+        dlg.cb_low_rpm_mode.setChecked(True)
+        assert dlg.spin_rpm_limit.value() == 10, "勾选低 RPM 模式应自动将默认 60 RPM 调整为 10"
         dlg.save_settings()
         assert db.get_setting("download_concurrency") == "8"
+        assert db.get_setting("saber_low_rpm_mode") == "1"
+        assert db.get_setting("saber_rpm_limit") == "10"
         assert DownloadPolicy.from_settings().concurrency == 8
     finally:
         _cleanup()

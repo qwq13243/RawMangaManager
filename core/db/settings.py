@@ -93,6 +93,7 @@ _CHECKS = (
     ("saber_use_lama", bool, True),
     ("saber_max_retries", int, 3),
     ("saber_rpm_limit", int, 60),
+    ("saber_low_rpm_mode", bool, False),
     ("saber_render_auto_font", bool, True),
     ("saber_render_font_min", int, 14),
     ("saber_render_font_max", int, 42),

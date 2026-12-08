@@ -93,6 +93,10 @@ class SaberConfig:
         return int(db.get_setting('saber_rpm_limit', str(DEFAULT_rpm_TRANSLATION)))
 
     @property
+    def low_rpm_mode(self):
+        return db.get_setting('saber_low_rpm_mode', '0') == '1'
+
+    @property
     def max_retries(self):
         return int(db.get_setting('saber_max_retries', str(DEFAULT_TRANSLATION_MAX_RETRIES)))
         

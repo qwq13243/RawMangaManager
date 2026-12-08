@@ -288,6 +288,51 @@ def test_plan_projects_translate_settings():
         reset_db()
 
 
+def test_process_chapter_batch_merges_multiple_pages_into_one_api_call():
+    import core.saber.pipeline as pipeline_mod
+    tmp = tempfile.mkdtemp(prefix="rmm_ch_batch_")
+    pairs = []
+    for i in range(3):
+        src = os.path.join(tmp, f"p{i}.jpg")
+        dst = os.path.join(tmp, f"out_p{i}.jpg")
+        Image.new("RGB", (60, 90), (255, 255, 255)).save(src)
+        pairs.append((src, dst))
+
+    class _PerPageDetector:
+        def __init__(self):
+            self.n = 0
+
+        def detect(self, image):
+            self.n += 1
+            return _DetResult([_Block((5, 5, 25, 30)), _Block((30, 5, 55, 30))], mask="MASK")
+
+    batch_calls = []
+
+    def fake_batch_translate(texts, **kwargs):
+        batch_calls.append((list(texts), kwargs.get("batch_retry")))
+        return [f"译{i}" for i in range(len(texts))]
+
+    original = _patch_heavy()
+    orig_pipe_trans = pipeline_mod.translate_batch_text
+    pipeline_mod.translate_batch_text = fake_batch_translate
+    try:
+        pipeline = SaberPipeline.__new__(SaberPipeline)
+        pipeline.detector = _PerPageDetector()
+        pipeline.ocr = _StubOcr("テスト")
+        pipeline.runner = PipelineRunner(stages_impl.default_stages(pipeline.detector, pipeline.ocr))
+        outcomes = list(pipeline.process_chapter_batch(pairs, glossary="术语"))
+    finally:
+        pipeline_mod.translate_batch_text = orig_pipe_trans
+        _restore(original)
+
+    assert len(batch_calls) == 1, f"3 页 6 个气泡应合并为 1 次翻译请求，实际 {len(batch_calls)} 次"
+    assert len(batch_calls[0][0]) == 6 and batch_calls[0][1] is True
+    assert len(outcomes) == 3
+    for _src, dst, ok, stats in outcomes:
+        assert ok is True and os.path.isfile(dst)
+        assert stats["bubbles"] == 2 and stats["failed_bubbles"] == 0 and stats["translated_ok"] == 2
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

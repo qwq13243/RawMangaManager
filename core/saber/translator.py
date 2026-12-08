@@ -165,7 +165,9 @@ def translate_batch_text(text_list, target_language, model_provider,
                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
                           glossary: str = "",
-                          item_retries: int = 2):
+                          item_retries: int = 2,
+                          batch_retry: bool = False,
+                          timeout: float = None):
     """
     批量翻译文本列表。
     """
@@ -215,6 +217,8 @@ def translate_batch_text(text_list, target_language, model_provider,
     # 但我们传过去的 batch_prompt 是整个 list，而 translate_single_text 只是把它当做 user content
     # 这正是我们想要的。
     
+    effective_timeout = timeout if timeout is not None else (120.0 if len(valid_texts) > 30 else 60.0)
+
     raw_response = translate_single_text(
         batch_prompt, 
         target_language, 
@@ -225,7 +229,8 @@ def translate_batch_text(text_list, target_language, model_provider,
         use_json_format=False, # 强制关闭 JSON 解析，我们自己解析 <|n|>
         custom_base_url=custom_base_url,
         rpm_limit_translation=rpm_limit_translation,
-        max_retries=max_retries
+        max_retries=max_retries,
+        timeout=effective_timeout,
     )
     
     # 解析结果
@@ -252,9 +257,11 @@ def translate_batch_text(text_list, target_language, model_provider,
         if attempt > 1:
             time.sleep(min(2.0 * attempt, 6.0))      # 第二轮起稍微等一下，避免连续打服务
         recovered = 0
-        for pos in failed_positions:
-            single = translate_single_text(
-                valid_texts[pos],
+        if batch_retry and len(failed_positions) > 1:
+            retry_texts = [valid_texts[pos] for pos in failed_positions]
+            retry_prompt = _assemble_batch_prompt(retry_texts)
+            retry_raw = translate_single_text(
+                retry_prompt,
                 target_language,
                 model_provider,
                 api_key,
@@ -264,10 +271,30 @@ def translate_batch_text(text_list, target_language, model_provider,
                 custom_base_url=custom_base_url,
                 rpm_limit_translation=rpm_limit_translation,
                 max_retries=max(1, int(max_retries)),
+                timeout=effective_timeout,
             )
-            if not _is_failed_result(single):
-                final_output[valid_indices[pos]] = str(single).strip()
-                recovered += 1
+            retry_parsed = _parse_batch_response(retry_raw, len(retry_texts))
+            for pos, cand in zip(failed_positions, retry_parsed):
+                if not _is_failed_result(cand):
+                    final_output[valid_indices[pos]] = str(cand).strip()
+                    recovered += 1
+        else:
+            for pos in failed_positions:
+                single = translate_single_text(
+                    valid_texts[pos],
+                    target_language,
+                    model_provider,
+                    api_key,
+                    model_name,
+                    prompt_content=system_prompt,
+                    use_json_format=False,
+                    custom_base_url=custom_base_url,
+                    rpm_limit_translation=rpm_limit_translation,
+                    max_retries=max(1, int(max_retries)),
+                )
+                if not _is_failed_result(single):
+                    final_output[valid_indices[pos]] = str(single).strip()
+                    recovered += 1
         logger.info("第 %d 轮逐条重试完成：恢复 %d 条", attempt, recovered)
         if recovered == 0:
             break        # 一条都没救回来，再试也是浪费
@@ -284,7 +311,8 @@ def translate_single_text(text, target_language, model_provider,
                           api_key=None, model_name=None, prompt_content=None, 
                           use_json_format=False, custom_base_url=None,
                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
-                          max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES):
+                          max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
+                          timeout: float = None):
     """
     使用指定的大模型翻译单段文本。
 
@@ -332,7 +360,8 @@ def translate_single_text(text, target_language, model_provider,
 
     request = TextRequest(text=text, system_prompt=prompt_content,
                           model=model_name or spec.default_model,
-                          target_language=target_language)
+                          target_language=target_language,
+                          timeout=float(timeout) if timeout is not None else 60.0)
     ctx = RequestContext(api_key=api_key or "",
                          base_url=custom_base_url or spec.default_base_url,
                          policy=_http_policy, session=_http_session)
