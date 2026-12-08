@@ -20,7 +20,7 @@ from typing import Callable, Dict, List
 
 from .connection import Database
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff')
 _ILLEGAL = re.compile(r'[\\/:*?"<>|]')
@@ -235,9 +235,15 @@ def _repair_media_state(db: Database, report: MigrationReport) -> None:
     report.repaired.update(stats)
 
 
+def _migrate_2_last_read_page(db: Database, report: MigrationReport) -> None:
+    if _add_column_if_missing(db, "chapters", "last_read_page", "INTEGER DEFAULT 0"):
+        report.repaired["added_column.chapters.last_read_page"] = 1
+
+
 MIGRATIONS: List[Migration] = [
     Migration(0, "基础表结构（settings / manga / chapters 及历史增量列）", _migrate_0_create_tables),
     Migration(1, "章节页数字段 + 查询索引 + 按磁盘真相修复媒体状态", _migrate_1_page_counts),
+    Migration(2, "章节断点阅读页码字段 last_read_page", _migrate_2_last_read_page),
 ]
 
 

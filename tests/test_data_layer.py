@@ -54,13 +54,14 @@ def test_parse_chapter_label():
 # ---------------------------------------------------------------- 迁移
 
 def test_migration_fresh_and_idempotent():
+    from core.db.schema import SCHEMA_VERSION
     db = _fresh_db()
     assert current_version(db) == 0
     report = migrate(db)
-    assert report.to_version == 1
-    assert db.query_one("PRAGMA user_version")[0] == 1
+    assert report.to_version == SCHEMA_VERSION
+    assert db.query_one("PRAGMA user_version")[0] == SCHEMA_VERSION
     columns = {row["name"] for row in db.query("PRAGMA table_info(chapters)")}
-    assert {"page_total", "page_downloaded", "page_translated"} <= columns
+    assert {"page_total", "page_downloaded", "page_translated", "last_read_page"} <= columns
     indexes = {row["name"] for row in db.query("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"idx_chapters_manga_num", "idx_manga_sort"} <= indexes
     # 幂等：第二次没有待执行迁移，也不会再备份
