@@ -169,6 +169,37 @@ def test_search_terms_via_dedicated_llm_parses_aliases_and_passes_auto_terms():
     assert res[0].dst == "黑户日向" and res[0].aliases == ["台版:黑户日向"]
 
 
+def test_extract_chapter_glossary_filters_junk_words_and_keeps_names():
+    def noisy_llm(_sys_p, _user_p):
+        return (
+            '['
+            '{"src":"日下ハナ","dst":"日下花","type":"person","note":"女"},'
+            '{"src":"出界","dst":"出界","type":"proper_noun","note":""},'
+            '{"src":"嫁担当","dst":"新娘担当","type":"proper_noun","note":""},'
+            '{"src":"先輩","dst":"前辈","type":"proper_noun","note":""},'
+            '{"src":"不存在的人","dst":"脑补人物","type":"person","note":""}'
+            ']'
+        )
+
+    pairs = [
+        ("日下ハナって知ってる？", "你认识日下花吗？"),
+        ("ボールが出界した！嫁担当だね先輩", "球出界了！你是新娘担当吧前辈"),
+    ]
+    merged, stats = extract_chapter_glossary_incremental(pairs, GlossaryStore(), llm_call=noisy_llm)
+    assert [(e.src, e.dst) for e in merged.entries] == [("日下ハナ", "日下花")], \
+        f"应只保留真实人名并滤掉杂词，实际 {merged.entries}"
+    assert stats["added"] == ["日下ハナ → 日下花"]
+
+
+def test_normalize_proxy_url():
+    from core.saber.glossary import normalize_proxy_url
+
+    assert normalize_proxy_url("127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert normalize_proxy_url("http://127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert normalize_proxy_url("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
+    assert normalize_proxy_url("   ") == ""
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

@@ -73,7 +73,8 @@ class OpenAiCompatAdapter:
         if not request.model and not self.spec.default_model:
             raise ProviderError(f"{self.spec.label} 需要模型名称")
         return create_openai_client(api_key=(ctx.api_key or "not-needed"), base_url=base_url,
-                                    timeout=request.timeout or 60.0)
+                                    timeout=request.timeout or 60.0,
+                                    proxy=(ctx.extra or {}).get("proxy"))
 
     # ---------- ProviderAdapter ----------
     def translate_text(self, request: TextRequest, ctx: RequestContext) -> str:

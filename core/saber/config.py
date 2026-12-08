@@ -137,6 +137,10 @@ class SaberConfig:
         return db.get_setting('saber_glossary_web_search', '1') == '1'
 
     @property
+    def glossary_proxy(self):
+        return (db.get_setting('saber_glossary_proxy', '') or '').strip()
+
+    @property
     def max_retries(self):
         return int(db.get_setting('saber_max_retries', str(DEFAULT_TRANSLATION_MAX_RETRIES)))
         

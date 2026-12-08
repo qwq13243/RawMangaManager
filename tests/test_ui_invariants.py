@@ -1198,7 +1198,9 @@ def test_settings_dialog_persists_detector_and_detect_size():
         assert dlg2.cb_auto_glossary.isChecked() is True
         assert dlg2.cb_glossary_api_enabled.isChecked() is False
         assert dlg2.glossary_model_combo.isEnabled() is False
+        assert dlg2.glossary_proxy_input.isEnabled() is True, "代理输入框在未启用独立 API 时也应可用（供 Bangumi 使用）"
 
+        dlg2.glossary_proxy_input.setText("127.0.0.1:7890")
         dlg2.cb_auto_glossary.setChecked(False)
         dlg2.cb_glossary_api_enabled.setChecked(True)
         assert dlg2.glossary_model_combo.isEnabled() is True
@@ -1215,6 +1217,7 @@ def test_settings_dialog_persists_detector_and_detect_size():
         assert db.get_setting("saber_glossary_base_url") == "https://api.example.com/v1"
         assert db.get_setting("saber_glossary_model_name") == "sonar-pro"
         assert db.get_setting("saber_glossary_web_search") == "1"
+        assert db.get_setting("saber_glossary_proxy") == "http://127.0.0.1:7890"
 
         from core.saber.translator import is_dedicated_glossary_search_enabled
         assert is_dedicated_glossary_search_enabled() is True

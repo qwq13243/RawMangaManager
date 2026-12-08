@@ -39,23 +39,11 @@ def is_local_service(base_url: Optional[str]) -> bool:
 def create_openai_client(
     api_key: str,
     base_url: Optional[str] = None,
-    timeout: float = 30.0
+    timeout: float = 30.0,
+    proxy: Optional[str] = None,
 ) -> OpenAI:
     """
-    创建 OpenAI 客户端（支持自动绕过本地服务的代理）
-    
-    Args:
-        api_key: API密钥
-        base_url: 基础URL（可选）
-        timeout: 超时时间（秒）
-    
-    Returns:
-        配置好的 OpenAI 客户端实例
-    
-    Notes:
-        - 自动检测是否为本地服务（localhost, 127.0.0.1等）
-        - 对于本地服务，强制禁用代理，避免系统代理干扰
-        - 对于远程服务，使用系统代理设置
+    创建 OpenAI 客户端（支持自动绕过本地服务的代理，以及显式指定远程代理）
     """
     # 为本地服务创建无代理的 HTTP 客户端
     if is_local_service(base_url):
@@ -75,6 +63,21 @@ def create_openai_client(
         )
         
         logger.debug(f"已创建无代理 OpenAI 客户端: {base_url}")
+    elif proxy and str(proxy).strip():
+        proxy_url = str(proxy).strip()
+        if "://" not in proxy_url:
+            proxy_url = f"http://{proxy_url}"
+        http_client = httpx.Client(
+            timeout=timeout,
+            proxy=proxy_url,
+        )
+        client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            http_client=http_client,
+            max_retries=0,
+        )
+        logger.debug(f"已创建带代理 OpenAI 客户端: {base_url or '默认'} (proxy={proxy_url})")
     else:
         # 远程服务使用默认配置（会使用系统代理）；禁用 SDK 内置隐式重试，避免绕过 RPM 限流并叠加超时
         client = OpenAI(

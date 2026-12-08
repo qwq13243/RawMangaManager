@@ -558,7 +558,8 @@ def translate_single_text(text, target_language, model_provider,
                           use_json_format=False, custom_base_url=None,
                           rpm_limit_translation: int = constants.DEFAULT_rpm_TRANSLATION,
                           max_retries: int = constants.DEFAULT_TRANSLATION_MAX_RETRIES,
-                          timeout: float = None):
+                          timeout: float = None,
+                          proxy: str = None):
     """
     使用指定的大模型翻译单段文本。
 
@@ -608,9 +609,11 @@ def translate_single_text(text, target_language, model_provider,
                           model=model_name or spec.default_model,
                           target_language=target_language,
                           timeout=float(timeout) if timeout is not None else 60.0)
+    extra = {"proxy": proxy} if proxy else {}
     ctx = RequestContext(api_key=api_key or "",
                          base_url=custom_base_url or spec.default_base_url,
-                         policy=_http_policy, session=_http_session)
+                         policy=_http_policy, session=_http_session,
+                         extra=extra)
 
     while retry_count < max_retries:
         try:
@@ -644,7 +647,7 @@ def translate_single_text(text, target_language, model_provider,
 
     return translated_text
 
-def list_models(base_url, api_key=None, timeout=10):
+def list_models(base_url, api_key=None, timeout=10, proxy=None):
     """获取 OpenAI 兼容服务的模型列表（GET {base_url}/models）。
 
     返回 (models, error)：成功时 error 为空字符串；失败时 models 为空列表。
@@ -665,11 +668,21 @@ def list_models(base_url, api_key=None, timeout=10):
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     policy = HttpPolicy(timeout=(min(10.0, float(timeout)), float(timeout)), max_attempts=1)
+    proxies = None
+    if proxy and str(proxy).strip():
+        p = str(proxy).strip()
+        if "://" not in p:
+            p = f"http://{p}"
+        proxies = {"http": p, "https": p}
     last_error = ""
     for candidate in candidates:
         try:
-            resp = http_request(_http_session, "GET", f"{candidate}/models", headers=headers,
-                                policy=policy)
+            if proxies is not None:
+                resp = http_request(_http_session, "GET", f"{candidate}/models", headers=headers,
+                                    policy=policy, proxies=proxies)
+            else:
+                resp = http_request(_http_session, "GET", f"{candidate}/models", headers=headers,
+                                    policy=policy)
             if resp.status_code != 200:
                 last_error = f"HTTP {resp.status_code}: {resp.text[:150]}"
                 continue
@@ -694,7 +707,7 @@ def list_models(base_url, api_key=None, timeout=10):
     return [], last_error or "获取模型列表失败"
 
 
-def test_connection(model_provider, api_key=None, model_name=None, base_url=None):
+def test_connection(model_provider, api_key=None, model_name=None, base_url=None, proxy=None):
     """
     测试翻译服务连接。
     """
@@ -718,7 +731,8 @@ def test_connection(model_provider, api_key=None, model_name=None, base_url=None
             model_name=model_name,
             custom_base_url=base_url,
             max_retries=1, # At least 1 attempt
-            rpm_limit_translation=0 # Ignore RPM for test
+            rpm_limit_translation=0, # Ignore RPM for test
+            proxy=proxy,
         )
         
         if "翻译失败" in result:
@@ -769,6 +783,7 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: floa
         model_name = saber_config.glossary_model_name.strip()
         base_url = saber_config.glossary_base_url
         rpm_limit = 0   # 独立术语 API 不挤占主翻译 10 RPM 窗口
+        proxy = saber_config.glossary_proxy
     else:
         provider = saber_config.model_provider
         spec = provider_registry.get(provider)
@@ -780,6 +795,7 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: floa
         model_name = saber_config.model_name
         base_url = saber_config.base_url
         rpm_limit = saber_config.rpm_limit
+        proxy = None
 
     raw = translate_single_text(
         user_prompt,
@@ -793,5 +809,6 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *, timeout: floa
         rpm_limit_translation=rpm_limit,
         max_retries=1,
         timeout=timeout,
+        proxy=proxy,
     )
     return "" if _is_failed_result(raw) else raw

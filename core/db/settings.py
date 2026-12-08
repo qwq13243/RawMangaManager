@@ -104,6 +104,7 @@ _CHECKS = (
     ("saber_glossary_model_name", str, ""),
     ("saber_glossary_model_list", list, []),
     ("saber_glossary_web_search", bool, True),   # 专用术语 API 是否自带联网搜索能力
+    ("saber_glossary_proxy", str, ""),           # 术语表联网查询/Bangumi/专用 API 代理地址
     ("saber_render_auto_font", bool, True),
     ("saber_render_font_min", int, 14),
     ("saber_render_font_max", int, 42),

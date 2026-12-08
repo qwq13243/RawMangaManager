@@ -263,6 +263,19 @@ class SettingsDialog(QDialog):
         page_glossary = QWidget()
         form_glossary = QFormLayout(page_glossary)
 
+        proxy_row = QHBoxLayout()
+        self.glossary_proxy_input = QLineEdit(db.get_setting('saber_glossary_proxy', ''))
+        self.glossary_proxy_input.setPlaceholderText("留空使用系统代理；可填 http://127.0.0.1:7890")
+        btn_detect_proxy = QPushButton("🔍 读取系统代理")
+        btn_detect_proxy.clicked.connect(self.on_detect_glossary_proxy)
+        proxy_row.addWidget(self.glossary_proxy_input, 1)
+        proxy_row.addWidget(btn_detect_proxy)
+        form_glossary.addRow("联网代理地址", proxy_row)
+        form_glossary.addRow(QLabel(
+            "<span style='color:gray; font-size:10px;'>"
+            "用于 Bangumi / 维基查译名及下方术语专用 API（不受是否勾选独立 API 限制）</span>"
+        ))
+
         self.cb_glossary_api_enabled = QCheckBox("启用独立的术语表 / 联网查译名 API（不占用主翻译 RPM）")
         self.cb_glossary_api_enabled.setChecked(db.get_setting('saber_glossary_api_enabled', '0') == '1')
         self.cb_glossary_api_enabled.setToolTip(
@@ -421,17 +434,27 @@ class SettingsDialog(QDialog):
             return self.glossary_base_url_input.text().strip()
         return provider_registry.base_url_for(provider, self.glossary_base_url_input.text().strip())
 
+    def on_detect_glossary_proxy(self):
+        from core.saber.glossary import detect_system_proxy
+        detected = detect_system_proxy()
+        if detected:
+            self.glossary_proxy_input.setText(detected)
+            QMessageBox.information(self, "读取成功", f"已读取到系统代理地址：\n{detected}")
+        else:
+            QMessageBox.information(self, "未检测到", "当前系统未启用代理或未设置环境变量，请手动填写。")
+
     def on_fetch_glossary_models(self):
         from core.saber.translator import list_models
         provider = self.glossary_provider_combo.currentText()
         base_url = self._current_glossary_base_url()
         api_key = self.glossary_api_key_input.text().strip()
+        proxy = self.glossary_proxy_input.text().strip()
         if provider == 'custom' and not base_url:
             QMessageBox.warning(self, "提示", "请先填写术语专用服务的 Base URL")
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            models, error = list_models(base_url, api_key)
+            models, error = list_models(base_url, api_key, proxy=proxy)
         finally:
             QApplication.restoreOverrideCursor()
         if not models:
@@ -453,6 +476,7 @@ class SettingsDialog(QDialog):
         api_key = self.glossary_api_key_input.text().strip()
         model_name = self.glossary_model_combo.currentText().strip()
         base_url = self._current_glossary_base_url()
+        proxy = self.glossary_proxy_input.text().strip()
         if provider == 'custom' and not base_url:
             QMessageBox.warning(self, "提示", "自定义服务需要填写 Base URL")
             return
@@ -462,7 +486,7 @@ class SettingsDialog(QDialog):
         from core.saber.translator import test_connection
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            success, msg = test_connection(provider, api_key, model_name, base_url)
+            success, msg = test_connection(provider, api_key, model_name, base_url, proxy=proxy)
         finally:
             QApplication.restoreOverrideCursor()
         if success:
@@ -583,6 +607,8 @@ class SettingsDialog(QDialog):
             g_models = [self.glossary_model_combo.itemText(i) for i in range(self.glossary_model_combo.count())]
         db.set_setting("saber_glossary_model_list", json.dumps(g_models, ensure_ascii=False))
         db.set_setting("saber_glossary_web_search", "1" if self.cb_glossary_web_search.isChecked() else "0")
+        from core.saber.glossary import normalize_proxy_url
+        db.set_setting("saber_glossary_proxy", normalize_proxy_url(self.glossary_proxy_input.text()))
 
         db.repos.settings.set_many({})      # 预留：批量接口就位（当前逐项写，语义不变）
 

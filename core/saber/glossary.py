@@ -54,6 +54,51 @@ def _make_http_session() -> requests.Session:
 
 _HTTP = _make_http_session()
 
+# 静默增量提取黑名单：常见泛称/普通日常词/非专名后缀，防止术语表无限膨胀
+_GENERIC_STOPWORDS = frozenset({
+    "出界", "先生", "先輩", "後輩", "会長", "副会長", "社長", "部長", "委員長", "理事長",
+    "校長", "監督", "担任", "友達", "親友", "彼氏", "彼女", "家族", "学校", "学園",
+    "教室", "部活", "クラス", "クラスメイト", "みんな", "みんなさん", "皆さん",
+    "お母さん", "お父さん", "お姉ちゃん", "お兄ちゃん", "お姉さん", "お兄さん",
+    "ママ", "パパ", "兄貴", "姉貴", "自分", "相手", "人間", "世界", "日本", "東京",
+})
+_NON_PROPER_SUFFIXES = ("担当", "状態", "モード", "レベル", "タイム", "チャンス", "ルール", "ポイント")
+
+
+def normalize_proxy_url(raw: str) -> str:
+    """规范化代理地址：例如 '127.0.0.1:7890' -> 'http://127.0.0.1:7890'，空串返回 ''。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = f"http://{text}"
+    return text
+
+
+def detect_system_proxy() -> str:
+    """读取当前操作系统或环境变量配置的代理地址（用于设置页一键填充）。"""
+    import urllib.request
+
+    proxies = urllib.request.getproxies() or {}
+    for key in ("https", "http", "all"):
+        val = str(proxies.get(key) or "").strip()
+        if val:
+            return normalize_proxy_url(val)
+    return ""
+
+
+def _resolve_proxies(proxy: Optional[str] = None) -> Optional[Dict[str, str]]:
+    if proxy is None:
+        try:
+            from .config import config as saber_config
+            proxy = saber_config.glossary_proxy
+        except Exception:      # noqa: BLE001
+            proxy = ""
+    norm = normalize_proxy_url(proxy or "")
+    if not norm:
+        return None
+    return {"http": norm, "https": norm}
+
 SOURCE_LABELS = {
     "manual": "手动",
     "web": "联网",
@@ -447,14 +492,18 @@ def _compact_gender(gender_raw: str) -> str:
     return ""
 
 
-def _fetch_bgm_character_detail(char_item: Dict[str, Any], timeout: float = 10.0) -> Optional[GlossaryEntry]:
+def _fetch_bgm_character_detail(
+    char_item: Dict[str, Any],
+    timeout: float = 10.0,
+    proxies: Optional[Dict[str, str]] = None,
+) -> Optional[GlossaryEntry]:
     cid = char_item.get("id")
     jp_name = str(char_item.get("name") or "").strip()
     relation = str(char_item.get("relation") or "").strip()
     if not cid or not jp_name:
         return None
     try:
-        resp = _HTTP.get(f"{BGM_API_BASE}/characters/{cid}", timeout=timeout)
+        resp = _HTTP.get(f"{BGM_API_BASE}/characters/{cid}", timeout=timeout, proxies=proxies)
         if resp.status_code != 200:
             return None
         detail = resp.json()
@@ -487,12 +536,14 @@ def search_bangumi_subjects(
     limit: int = 5,
     timeout: float = 12.0,
     errors: Optional[List[str]] = None,
+    proxy: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """按日文名/中文名搜索 Bangumi 漫画条目（type=1），v0 失败或无结果时回退旧搜索接口。"""
     clean_queries = [q.strip() for q in queries if q and q.strip()]
     if not clean_queries:
         return []
 
+    proxies = _resolve_proxies(proxy)
     seen_ids = set()
     candidates: List[Dict[str, Any]] = []
     for query in clean_queries[:3]:
@@ -503,6 +554,7 @@ def search_bangumi_subjects(
                 json={"keyword": query, "filter": {"type": [1]}},
                 params={"limit": limit},
                 timeout=timeout,
+                proxies=proxies,
             )
             if resp.status_code != 200:
                 msg = f"Bangumi v0 搜索返回 HTTP {resp.status_code}"
@@ -538,6 +590,7 @@ def search_bangumi_subjects(
                     f"{BGM_LEGACY_SEARCH}/{quote(query, safe='')}",
                     params={"type": 1, "responseGroup": "small", "max_results": limit},
                     timeout=timeout,
+                    proxies=proxies,
                 )
                 if resp.status_code != 200:
                     continue
@@ -568,10 +621,12 @@ def fetch_bangumi_glossary(
     max_characters: int = 16,
     timeout: float = 10.0,
     errors: Optional[List[str]] = None,
+    proxy: Optional[str] = None,
 ) -> List[GlossaryEntry]:
     """拉取指定 Bangumi 条目的角色译名表。"""
+    proxies = _resolve_proxies(proxy)
     try:
-        resp = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}/characters", timeout=timeout)
+        resp = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}/characters", timeout=timeout, proxies=proxies)
         if resp.status_code != 200:
             if errors is not None:
                 errors.append(f"Bangumi 角色接口返回 HTTP {resp.status_code}")
@@ -593,7 +648,7 @@ def fetch_bangumi_glossary(
 
     entries: List[GlossaryEntry] = []
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(targets)))) as pool:
-        for entry in pool.map(lambda c: _fetch_bgm_character_detail(c, timeout=timeout), targets):
+        for entry in pool.map(lambda c: _fetch_bgm_character_detail(c, timeout=timeout, proxies=proxies), targets):
             if entry is not None:
                 entries.append(entry)
     return entries
@@ -617,9 +672,15 @@ def _wiki_title_matches(page_title: str, queries: Sequence[str]) -> bool:
     return False
 
 
-def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tuple[str, str]:
+def fetch_zh_wiki_excerpt(
+    queries: Sequence[str],
+    *,
+    timeout: float = 6.0,
+    proxy: Optional[str] = None,
+) -> Tuple[str, str]:
     """补充查询中文维基百科条目摘要/角色段落（带标题相关性校验，不通直接返回空）。"""
     clean_queries = [q.strip() for q in queries if q and q.strip()]
+    proxies = _resolve_proxies(proxy)
     for query in clean_queries[:2]:
         try:
             r = _HTTP.get(
@@ -632,6 +693,7 @@ def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tu
                     "format": "json",
                 },
                 timeout=timeout,
+                proxies=proxies,
             )
             if r.status_code != 200:
                 continue
@@ -654,6 +716,7 @@ def fetch_zh_wiki_excerpt(queries: Sequence[str], *, timeout: float = 6.0) -> Tu
                     "format": "json",
                 },
                 timeout=timeout,
+                proxies=proxies,
             )
             if r2.status_code != 200:
                 continue
@@ -792,17 +855,19 @@ def lookup_web_glossary(
     skip_updated: bool = True,
     llm_call: Optional[Callable[[str, str], str]] = None,
     dedicated_search_llm: bool = False,
+    proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """详情页主动触发的联网查译名：Bangumi 优先 + 维基补充 +（可选）术语专用搜索 API 检索与校准。"""
     existing_store = parse_glossary(existing)
     queries = [q for q in (title_jp, title_zh, title_romaji) if q and q.strip()]
     errors: List[str] = []
+    proxies = _resolve_proxies(proxy)
 
     candidates: List[Dict[str, Any]] = []
     chosen: Optional[Dict[str, Any]] = None
     if subject_id:
         try:
-            r = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}", timeout=10.0)
+            r = _HTTP.get(f"{BGM_API_BASE}/subjects/{int(subject_id)}", timeout=10.0, proxies=proxies)
             if r.status_code == 200:
                 s = r.json()
                 chosen = {
@@ -820,14 +885,14 @@ def lookup_web_glossary(
             logger.warning(msg)
             errors.append(msg)
     else:
-        candidates = search_bangumi_subjects(queries, errors=errors)
+        candidates = search_bangumi_subjects(queries, errors=errors, proxy=proxy)
         if candidates and candidates[0]["score"] >= 0.55:
             chosen = candidates[0]
 
     web_entries: List[GlossaryEntry] = []
     sources_used: List[str] = []
     if chosen and chosen.get("id"):
-        bgm_entries = fetch_bangumi_glossary(int(chosen["id"]), errors=errors)
+        bgm_entries = fetch_bangumi_glossary(int(chosen["id"]), errors=errors, proxy=proxy)
         if bgm_entries:
             web_entries.extend(bgm_entries)
             sources_used.append(f"Bangumi（{chosen['name_cn'] or chosen['name']}）")
@@ -845,7 +910,7 @@ def lookup_web_glossary(
             wiki_queries.append(title_zh)
         if title_jp:
             wiki_queries.append(title_jp)
-        wiki_title, wiki_excerpt = fetch_zh_wiki_excerpt(wiki_queries)
+        wiki_title, wiki_excerpt = fetch_zh_wiki_excerpt(wiki_queries, proxy=proxy)
         if wiki_excerpt:
             sources_used.append(f"中文维基（{wiki_title}）")
 
@@ -918,14 +983,35 @@ def lookup_web_glossary(
 # 每话翻完静默增量提取（绝不联网，仅锚定本话真实 OCR 原文与译文）
 # ---------------------------------------------------------------------------
 
+def _is_valid_auto_term(src: str, dst: str, kind: str, chapter_jp_norm: str) -> bool:
+    """严格过滤每话自动提取候选词，防止日常词/吐槽组合词污染术语表。"""
+    s = src.strip()
+    d = dst.strip()
+    if len(s) < 2 or len(s) > 20 or not d or len(d) > 20:
+        return False
+    # 必须真实出现在本话日文 OCR 文本中，杜绝模型凭空脑补
+    if _norm_key(s) not in chapter_jp_norm:
+        return False
+    if s in _GENERIC_STOPWORDS or d in _GENERIC_STOPWORDS:
+        return False
+    # 非人名时，严禁收集「日文=中文」完全同形的常见词（如 出界 → 出界）以及普通组合词后缀（如 嫁担当）
+    if kind != "person":
+        if _norm_key(s) == _norm_key(d):
+            return False
+        if any(s.endswith(suf) or d.endswith(suf) for suf in _NON_PROPER_SUFFIXES):
+            return False
+    return True
+
+
 def extract_chapter_glossary_incremental(
     dialogue_pairs: Sequence[Tuple[str, str]],
     existing: Any,
     *,
     llm_call: Callable[[str, str], str],
     max_pairs: int = 120,
+    max_new_per_chapter: int = 5,
 ) -> Tuple[GlossaryStore, Dict[str, List[str]]]:
-    """根据本话实际翻译过的 (OCR原文, 译文) 增量抽取新出现的人名与专有名词。"""
+    """根据本话实际翻译过的 (OCR原文, 译文) 严格增量抽取新出现的人名与核心专名（宁缺毋滥）。"""
     existing_store = parse_glossary(existing)
     clean_pairs = []
     for src, dst in dialogue_pairs or ():
@@ -950,28 +1036,39 @@ def extract_chapter_glossary_incremental(
         dialogue_lines.append(line)
         total_chars += len(line)
 
+    chapter_jp_norm = _norm_key("".join(s for s, _d in clean_pairs[:max_pairs]))
+
     system_prompt = (
-        "你是漫画术语自动整理助手。请从本话对话的「日文原文 | 中文译文」中，"
-        "只提取**新出现的**重要专有名词：人物姓名/昵称、地名、组织/学校/作品内特有设定。\n"
-        "严格要求：\n"
-        "1. 严禁重复输出「已有术语表」里已经存在的词条；\n"
-        "2. 严禁提取普通日常词汇、拟声词、感叹词或整句对话；\n"
-        "3. `src` 必须是本话日文原文里真实出现的专有名词片段，`dst` 是对应中文译名；\n"
-        "4. `note` 可选，控制在 12 字以内，仅写从本话能明确看出的性别/称呼关系/简短口吻（如「女，用敬语」），不确定就留空字符串；\n"
-        "5. 只输出 JSON 数组：[{\"src\":\"...\",\"dst\":\"...\",\"note\":\"...\"}]，没有新专名就输出 []。"
+        "你是极度克制的漫画人名与核心专名提取助手。请遵循「宁缺毋滥」原则，从本话对话中**只提取真正需要跨话统一译法的词**：\n"
+        "【允许提取】\n"
+        "1. `person`（最优先）：新登场的人物姓名、姓氏或固定昵称（如 日下ハナ → 日下花、黒戸 → 黑户）；\n"
+        "2. `proper_noun`（极少）：仅限反复出现且易译错的作品专属虚构专名（如虚构学校全称、独特招式/组织名）。\n"
+        "【严禁提取】\n"
+        "- 任何普通日常词汇、动词、形容词、体育/生活术语（如「出界」「学校」「部活」）；\n"
+        "- 任何吐槽/临时组合词或普通身份称谓（如「嫁担当」「先生」「先輩」「委員長」「理事長」「お母さん」）；\n"
+        "- 「已有术语表」里已出现的词条，以及日文和中文完全同形的普通汉字词。\n"
+        "【输出格式】\n"
+        "- `src` 必须是本话日文原文里真实出现的精确片段；`note` 限 12 字以内，仅写从本话能明确看出的性别或简短称呼关系，不确定就留空；\n"
+        "- 只输出 JSON 数组：[{\"src\":\"...\",\"dst\":\"...\",\"type\":\"person\",\"note\":\"...\"}]；本话没有新人物或核心专名就直接输出 []。"
     )
     user_prompt = (
         f"【已有术语表】\n{existing_block}\n\n"
         f"【本话对话（日文 | 中文）】\n" + "\n".join(dialogue_lines)
     )
     raw = llm_call(system_prompt, user_prompt)
-    incoming: List[GlossaryEntry] = []
+    candidates: List[Tuple[int, GlossaryEntry]] = []
     for item in _parse_json_array_from_llm(raw):
         src = str(item.get("src") or "").strip()
         dst = str(item.get("dst") or "").strip()
         note = str(item.get("note") or "").strip()[:24]
-        if not src or not dst or len(src) > 24 or len(dst) > 24:
+        kind = str(item.get("type") or "proper_noun").strip().lower()
+        if kind not in ("person", "proper_noun"):
+            kind = "proper_noun"
+        if not _is_valid_auto_term(src, dst, kind, chapter_jp_norm):
             continue
-        incoming.append(GlossaryEntry(src=src, dst=dst, note=note, source="auto"))
+        priority = 0 if kind == "person" else 1
+        candidates.append((priority, GlossaryEntry(src=src, dst=dst, note=note, source="auto")))
 
+    candidates.sort(key=lambda pair: pair[0])
+    incoming = [entry for _prio, entry in candidates[:max_new_per_chapter]]
     return merge_glossary_entries(existing_store, incoming, mode="auto_append")
