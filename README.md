@@ -1,10 +1,12 @@
-# RawMangaManager v2.4
+# RawMangaManager v2.5
 
 在 Windows 上管理本地漫画。搜索时对比不同来源的最新话号，订阅后挑选想下载的章节，再从上次停下的那一页继续读。日文机翻按需安装。
 
-[安装与启动](#安装与启动) · [搜索与追更](#搜索与追更) · [源站与域名同步](docs/SOURCES.md) · [维护指南](docs/V24.md) · [发行版本](https://github.com/qwq13243/RawMangaManager/releases)
+[安装与启动](#安装与启动) · [搜索与追更](#搜索与追更) · [六源在线更新](docs/SOURCES.md) · [维护指南](docs/V24.md) · [发行版本](https://github.com/qwq13243/RawMangaManager/releases)
 
 ![书库总览，顶部显示继续阅读，下方按封面展示更新和未读标记](docs/screenshots/library.png)
+
+**v2.5 支持六个内置来源在线更新。** 旧版用户先升级一次客户端。此后，已支持的入口、接口路径和页面解析规则会在启动时同步，也可在「源站管理」点「同步源站规则」。只需联网使用软件，无需安装 Dot、登录 GitHub 或下载模型。
 
 ## 安装与启动
 
@@ -33,7 +35,7 @@ py -3.12 -m venv .venv
 
 | 来源 | 适合的用法 | 注意事项 |
 | --- | --- | --- |
-| KlManga、NicoManga、Rawdevart | 日文连载，按话查看目录和下载 | 域名同步覆盖前两个来源 |
+| KlManga、NicoManga、Rawdevart | 日文连载，按话查看目录和下载 | 前两者同步候选域名，Rawdevart 同步解析规则 |
 | NAVER | 韩文连载、今日连载、精选投稿、自由投稿 | 今日连载无需关键词。批量追更检查首屏，长期未更新时在详情页点「更新章节」 |
 | 13DL、MANGA ZIP | 单行本检索、卷号和镜像整理 | 在浏览器完成取件后导入本地卷包，合卷保留为一个阅读单元 |
 
@@ -76,8 +78,8 @@ ZIP、CBZ 可直接导入。RAR、CBR 还需可用的 UnRAR。批量导入前请
 
 ## 源站维护
 
-在「源站管理」点「同步远端 domains.json」可更新 KlManga 和 NicoManga 的候选入口。想判断搜索、目录或图片是否可用，可在源码版点「重新巡检」。
+KlManga 和 NicoManga 可同步候选入口，NAVER、Rawdevart、13DL 和 MANGA ZIP 可同步兼容的解析规则。源码版点「重新巡检」可检查本机当前缓存。新协议或超出规则范围的改动仍需升级程序。
 
-[源站说明与排障](docs/SOURCES.md) · [域名表](domains.json) · [域名变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json) · [代码目录](docs/FILE_GUIDE.md)
+[源站说明与排障](docs/SOURCES.md) · [六源配置](domains.json) · [配置变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json) · [代码目录](docs/FILE_GUIDE.md)
 
 书库、详情和阅读器截图使用程序自带的演示数据。搜索截图记录一次实际查询，源站内容可能变化。

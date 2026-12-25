@@ -49,6 +49,12 @@ class V23(unittest.TestCase):
         set_db(self.db)
         self.db.set_setting("base_dir", str(self.lib))
         self.db.set_setting("remote_domains_auto_sync", "0")
+        # These historical fixtures use the original response format, independent of live rules.
+        from core.sources.online_rules import DEFAULTS
+        for key in ("naverko", "rawdevart"):
+            saved = patch.object(registry.get(key).scraper, "rules", DEFAULTS[key])
+            saved.start()
+            self.addCleanup(saved.stop)
 
     def tearDown(self):
         QTest.qWait(10)

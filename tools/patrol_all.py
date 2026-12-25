@@ -52,11 +52,11 @@ def eligible(records, now):
     return len({r["day"] for r in records if "2026-12-25" <= r["day"] < now.date().isoformat()}) >= 7
 
 
-def probe(reg, case, index):
+def probe(reg, case, index, domains=None):
     start = time.monotonic()
     try:
         if case in ("klmanga", "nicomanga"):
-            entry = bundled_manifest()["sources"][case]
+            entry = (domains or bundled_manifest()["sources"])[case]
             r = check_source(reg.get(case), entry, CASES[case][index][0])
             r["configured"] = entry["active_domain"]
         else:
@@ -120,6 +120,7 @@ def evaluate(case, run, records, now):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify", action="store_true", help="独立验证，不计入观察天数")
+    parser.add_argument("--client", action="store_true", help="检查客户端缓存，独立于维护任务")
     args = parser.parse_args()
     now = datetime.now(ZONE)
     day = now.date().isoformat()
@@ -128,15 +129,26 @@ def main():
     start = read(daily)["started"] if daily.exists() else now.isoformat()
     doc = dict(started=start, day=day, checked=now.isoformat(), prior_days=len(records),
                mode="repair" if eligible(records, now) else "observe", cases={})
+    domains = dict(bundled_manifest()["sources"])
+    if args.client:
+        from core.sources.domain_sync import domain_sync, parse_manifest
+        doc["mode"] = "client"
+        try:
+            domains.update(domain_sync._approved(parse_manifest(domain_sync.cache_path.read_bytes())))
+        except (OSError, ValueError):
+            domains = dict(bundled_manifest()["sources"])
     set_db(PatrolSettings(remote_domains_auto_sync="0", timeout="15"))
     with tempfile.TemporaryDirectory() as tmp:
-        reg = SourceRegistry(plugins_dir=Path(tmp) / "empty")
+        reg = SourceRegistry(plugins_dir=Path(tmp) / "empty", use_cache=args.client)
+        doc["rules_v1"] = {a.key: a.rules for a in reg.all() if a.key not in domains}
         for case in CASES:
-            result = evaluate(case, lambda i: probe(reg, case, i), records, now)
+            result = evaluate(case, lambda i: probe(reg, case, i, domains), records, now)
             doc["cases"][case] = result
             print(case, result["state"], *result["issues"], flush=True)
     stamp = now.strftime("%Y%m%d-%H%M%S-%f") + ".json"
-    if args.verify:
+    if args.client:
+        write(REPORTS / "client.json", doc)
+    elif args.verify:
         write(REPORTS / "verify.json", doc)
     else:
         write(REPORTS / "runs" / stamp, doc)

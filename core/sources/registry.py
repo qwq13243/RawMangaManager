@@ -90,7 +90,8 @@ class SourceAdapter:
 
 
 class SourceRegistry:
-    def __init__(self, plugins_dir=None):
+    def __init__(self, plugins_dir=None, *, use_cache=True):
+        self.use_cache = use_cache
         self._adapters: Dict[str, SourceAdapter] = {}
         self._aliases: Dict[str, str] = {}
         self._loaded = False
@@ -148,7 +149,8 @@ class SourceRegistry:
         from .originals import add_originals
         add_originals(self)
         from .domain_sync import domain_sync
-        domain_sync.apply_cache(tuple(self._adapters.values()))
+        if self.use_cache:
+            domain_sync.apply_cache(tuple(self._adapters.values()))
 
     def _plugins_path(self):
         from pathlib import Path

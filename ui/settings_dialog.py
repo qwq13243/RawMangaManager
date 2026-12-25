@@ -151,7 +151,7 @@ class SettingsDialog(QDialog):
         self.http_proxy.setPlaceholderText("http://127.0.0.1:7897（留空使用默认网络）")
         form_general.addRow("源站 HTTP 代理", self.http_proxy)
         self.remote_domains_url = QLineEdit(db.get_setting("remote_domains_url", REMOTE_DOMAINS_DEFAULT_URL))
-        form_general.addRow("远端域名表 HTTPS 地址", self.remote_domains_url)
+        form_general.addRow("源站配置 HTTPS 地址", self.remote_domains_url)
         self.remote_domains_auto = ToggleSwitch("启动后和请求失败时自动同步")
         self.remote_domains_auto.setChecked(coerce_value("remote_domains_auto_sync", db.get_setting("remote_domains_auto_sync", "1")))
         form_general.addRow(self.remote_domains_auto)

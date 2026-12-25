@@ -1,4 +1,4 @@
-"""Publish one verified domain switch or its exact reversal, never other local commits."""
+"""Publish one verified source configuration change or its exact reversal, never other local commits."""
 import os
 import sys
 from datetime import datetime
@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import source_repair as repair
 from tools.patrol_all import ZONE, read, write
 from core.sources.domain_sync import parse_manifest
+from tools.patrol_cases import source
 
 URL = "https://github.com/qwq13243/RawMangaManager.git"
 NAME = "domains.json"
@@ -20,7 +21,7 @@ def publish():
     log = repair.LOG
     require(not (log / "pending.json").exists(), "存在未完成的维护")
     record = read(log / "last.json")
-    require(record["file"] == NAME and record["status"] in ("已应用", "已回滚"), "仅发布域名切换或回滚")
+    require(record["file"] == NAME and record["status"] in ("已应用", "已回滚"), "仅发布源站配置或回滚")
     require(record["id"].isdigit() and record.get("commit"), "未提交的修复")
     require(git("symbolic-ref", "HEAD").decode().strip() == BRANCH, "仅限 main")
     require(git("remote", "get-url", "--push", "--all", "origin").decode().splitlines() == [URL]
@@ -38,18 +39,23 @@ def publish():
     old, new = (after, before) if rollback else (before, after)
     case = record["case"]
     repair.validate(case, NAME, old, new)
-    require(parse_manifest(old)["sources"][case]["active_domain"] !=
-            parse_manifest(new)["sources"][case]["active_domain"], "域名没有变化")
+    key = source(case)
+    manifest = parse_manifest(new)
     require(old == git("show", record["base"] + ":" + NAME), "原始域名表不匹配")
-    for key, content in (("before", old), ("after", new)):
-        require((log / record["id"] / key).read_bytes().replace(b"\r\n", b"\n") == content,
+    for filename, content in (("before", old), ("after", new)):
+        require((log / record["id"] / filename).read_bytes().replace(b"\r\n", b"\n") == content,
                 "域名表与验证记录不符")
     if not rollback:
         primary = report["cases"][case]["attempts"][0]
-        target = parse_manifest(new)["sources"][case]["active_domain"]
-        require(report["checked"] >= record["time"] and primary["ok"] and primary["domain"] == target
-                and primary["configured"] == target and primary["attempted"][0]["ok"]
-                and primary["attempted"][0]["domain"] == target, "需要修复后直接命中新域名")
+        require(report["checked"] >= record["time"] and primary["ok"], "需要修复后复查")
+        if key in manifest["sources"]:
+            target = manifest["sources"][key]["active_domain"]
+            require(primary["domain"] == target and primary["configured"] == target
+                    and primary["attempted"][0]["ok"] and primary["attempted"][0]["domain"] == target,
+                    "需要修复后直接命中新域名")
+        else:
+            require(report.get("rules_v1", {}).get(key) == manifest["rules_v1"][key],
+                    "复验配置与待发布规则不一致")
         require(all(item["attempts"][0]["ok"] for item in report["cases"].values()), "主样本尚未全部通过")
 
     def remote_head():

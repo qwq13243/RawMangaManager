@@ -83,7 +83,7 @@ def main():
         try:
             from core.database import db
             db.set_setting("remote_domains_auto_sync", "0")
-            reg = SourceRegistry(plugins_dir=Path(tmp) / "empty")
+            reg = SourceRegistry(plugins_dir=Path(tmp) / "empty", use_cache=False)
             failed = 0
             for case in args.source or CASES:
                 result = inspect(reg, case, args.sample)

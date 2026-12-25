@@ -38,4 +38,4 @@ def start_initial_domain_sync():
         result = domain_sync.sync_remote(cancelled=ctx.cancel_check)
         return JobResult(ok=result.ok, error=result.error, details={"updated": result.updated})
 
-    return submit_source_job(STARTUP_SYNC_ACTION, "同步源站域名", sync)
+    return submit_source_job(STARTUP_SYNC_ACTION, "同步源站配置", sync)

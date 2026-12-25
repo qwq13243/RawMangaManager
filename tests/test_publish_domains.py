@@ -20,6 +20,12 @@ class Publication(unittest.TestCase):
             git.assert_not_called()
 
     def test_publish(self):
+        self.exercise(False)
+
+    def test_publish_rules(self):
+        self.exercise(True)
+
+    def exercise(self, rules):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             remote = str(root / "remote.git")
@@ -39,6 +45,10 @@ class Publication(unittest.TestCase):
                 entry = dict(active_domain="old.example", seeds=["old.example", domain],
                              host_pattern="example", signature="fixture")
                 doc = dict(schema_version=1, sources=dict(klmanga=entry))
+                if rules:
+                    from core.sources.online_rules import DEFAULTS
+                    doc["rules_v1"] = json.loads(json.dumps(DEFAULTS))
+                    report["cases"]["challenge"] = dict(attempts=[dict(ok=True)])
                 old = json.dumps(doc).encode()
                 (repo / name).write_bytes(old)
                 git("add", name)
@@ -46,7 +56,11 @@ class Publication(unittest.TestCase):
                 git("push", "origin", "main")
                 base = repair.clean()
                 record = dict(id="12345", file=name, case="klmanga", base=base)
-                entry["active_domain"] = domain
+                if rules:
+                    record["case"] = "challenge"
+                    doc["rules_v1"]["naverko"]["search_key"] = "newList"
+                else:
+                    entry["active_domain"] = domain
                 new = json.dumps(doc).encode()
                 (repo / name).write_bytes(new)
                 repair.commit(name, "repair")
@@ -59,6 +73,8 @@ class Publication(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     publisher.publish()
                 result["domain"] = domain
+                if rules:
+                    report["rules_v1"] = doc["rules_v1"]
                 self.assertEqual(publisher.publish(), record["commit"])
                 self.assertEqual(publisher.publish(), record["commit"])
                 repair.rollback(record)

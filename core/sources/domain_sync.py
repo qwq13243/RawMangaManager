@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .online_rules import validate_rules
 from core.db import APP_ROOT, coerce_value
 from core.db.settings import REMOTE_DOMAINS_DEFAULT_URL
 from core.http import HttpPolicy, build_session, fetch_bytes
@@ -26,7 +27,15 @@ DNS_NAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+
 def parse_manifest(raw: bytes) -> dict:
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ValueError("域名表超出大小限制")
-    doc = json.loads(raw)
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("源站配置含重复字段")
+        return obj
+    try:
+        doc = json.loads(raw, object_pairs_hook=unique)
+    except RecursionError as exc:
+        raise ValueError("源站配置嵌套过深") from exc
     if (not isinstance(doc, dict) or type(doc.get("schema_version")) is not int
             or doc["schema_version"] != 1 or not isinstance(doc.get("sources"), dict)
             or not doc["sources"]):
@@ -41,6 +50,8 @@ def parse_manifest(raw: bytes) -> dict:
                 or any(not isinstance(host, str) or not DNS_NAME.fullmatch(host)
                        for host in [values[0], *seeds])):
             raise ValueError(f"{key}: 域名表字段无效")
+    if "rules_v1" in doc:
+        validate_rules(doc["rules_v1"])
     return doc
 
 
@@ -112,19 +123,22 @@ class DomainSyncService:
         return approved
 
     @staticmethod
-    def _apply(sources, adapters):
+    def _apply(sources, adapters, rules=None):
         updated = []
         for adapter in adapters:
             if adapter.key in sources and getattr(adapter, "origin", "builtin") == "builtin":
                 entry = sources[adapter.key]
                 adapter.apply_external_seeds(entry["active_domain"], entry["seeds"])
                 updated.append(adapter.key)
+            elif rules and adapter.key in rules and getattr(adapter, "origin", "builtin") == "builtin":
+                adapter.scraper.rules = dict(rules[adapter.key])
+                updated.append(adapter.key)
         return tuple(updated)
 
     def apply_cache(self, adapters) -> None:
         try:
-            approved = self._approved(parse_manifest(self.cache_path.read_bytes()))
-            self._apply(approved, adapters)
+            doc = parse_manifest(self.cache_path.read_bytes())
+            self._apply(self._approved(doc), adapters, doc.get("rules_v1"))
         except FileNotFoundError:
             return
         except (ValueError, OSError) as error:
@@ -166,11 +180,14 @@ class DomainSyncService:
                 adapters = self.registry.all()
                 prior = {}
                 try:
-                    prior = self._approved(parse_manifest(self.cache_path.read_bytes()))
+                    cached = parse_manifest(self.cache_path.read_bytes())
+                    prior = self._approved(cached)
+                    if "rules_v1" not in doc and "rules_v1" in cached:
+                        doc["rules_v1"] = cached["rules_v1"]
                 except (OSError, ValueError):
                     pass
                 self._write_cache({**doc, "sources": {**prior, **approved}})
-                updated = self._apply(approved, adapters)
+                updated = self._apply(approved, adapters, doc.get("rules_v1"))
                 self._synced_this_session = True
                 return SyncResult(True, updated=updated)
             except (ValueError, OSError) as error:

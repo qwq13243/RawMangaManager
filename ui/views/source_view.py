@@ -25,11 +25,11 @@ class SourceView(QWidget):
         self.title = QLabel("漫画源管理", objectName="pageTitle")
         header.addWidget(self.title, 1)
         self._button(header, "全部连通检测", self._probe_all, True).setIcon(line_icon("refresh", "#FFFFFF"))
-        self._button(header, "同步远端 domains.json", self._sync).setIcon(line_icon("queue"))
+        self._button(header, "同步源站规则", self._sync).setIcon(line_icon("queue"))
         self._button(header, "＋ 导入源站接口", self._import)
         self._button(header, "重新加载插件", self._reload)
         layout.addLayout(header)
-        self.notice = QLabel("◎  连通检测验证源站首页；定时巡检还会检查搜索与章节解析。", objectName="notice")
+        self.notice = QLabel("同步源站规则可更新域名和解析配置。重新巡检可检查搜索、目录及部分样本的首图。", objectName="notice")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
         daily = QHBoxLayout()
@@ -61,9 +61,10 @@ class SourceView(QWidget):
         if not self.retry.isEnabled():
             return
         try:
-            path = APP_ROOT / "reports" / "latest.json"
+            paths = [APP_ROOT / "reports" / name for name in ("latest.json", "client.json")]
+            path = max(paths, key=lambda p: p.stat().st_mtime_ns if p.exists() else 0)
             doc = json.loads(path.read_text(encoding="utf8"))
-            mode = "仅记录" if doc["mode"] == "observe" else "允许修复"
+            mode = {"observe": "仅记录", "client": "本机规则", "repair": "允许修复"}[doc["mode"]]
             details = []
             cases = doc["cases"]
             for key, result in cases.items():
@@ -87,7 +88,7 @@ class SourceView(QWidget):
         self._process.setWorkingDirectory(str(APP_ROOT))
         self._process.finished.connect(self._daily_done)
         self._process.errorOccurred.connect(self._daily_error)
-        self._process.start(sys.executable, ["-X", "utf8", str(APP_ROOT / "tools" / "patrol_all.py")])
+        self._process.start(sys.executable, ["-X", "utf8", str(APP_ROOT / "tools" / "patrol_all.py"), "--client"])
 
     def _daily_error(self, *_):
         self.retry.setEnabled(True)
@@ -211,7 +212,7 @@ class SourceView(QWidget):
         def sync(ctx):
             result = self.service.sync_remote_domains(ctx.cancel_check)
             return JobResult(ok=result.ok, summary=f"已更新 {len(result.updated)} 个源站" if result.ok else result.error)
-        self._run("sync", "同步远端域名表", sync)
+        self._run("sync", "同步源站配置", sync)
 
     def _reset(self, key):
         def reset(_ctx):

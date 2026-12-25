@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.patrol_all import ROOT, REPORTS, ZONE, eligible, history, read, write
 from tools.patrol_cases import CASES, source
 from core.sources.domain_sync import parse_manifest
+from core.sources.online_rules import DEFAULTS
 
 LOG = REPORTS / "repairs"
 CANDIDATE = ROOT / "backups" / "candidate"
@@ -68,8 +69,16 @@ def validate(case, name, old, new):
     key = source(case)
     if name == "domains.json":
         before, after = parse_manifest(old), parse_manifest(new)
+        if key in DEFAULTS:
+            require("rules_v1" in before and "rules_v1" in after, "缺少四源规则")
+            target = after["rules_v1"][key]
+            require(before["rules_v1"][key] != target, "目标规则未变化")
+            before["rules_v1"][key] = target
+            require(before == after, "只可修改目标来源的规则")
+            return
         entry = before["sources"][key]
         domain = after["sources"][key]["active_domain"]
+        require(domain != entry["active_domain"], "域名未变化")
         require(domain in entry["seeds"], "新域名需要人工确认")
         entry["active_domain"] = domain
         require(before == after, "只可切换已有候选域名")

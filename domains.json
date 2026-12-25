@@ -17,5 +17,54 @@
       "signature": "nicomanga",
       "last_verified_at": "2026-12-11T10:01:18Z"
     }
+  },
+  "rules_v1": {
+    "naverko": {
+      "host": "comic.naver.com",
+      "search_path": "/api/search/{section}?keyword={query}&page=1",
+      "weekday_path": "/api/webtoon/titlelist/weekday?week={day}",
+      "directory_path": "/api/article/list?titleId={id}&page={page}",
+      "detail_path": "/{section}/detail?titleId={id}&no={number}",
+      "search_key": "searchList",
+      "weekday_key": "titleList",
+      "title_key": "titleName",
+      "episodes_key": "articleList",
+      "subtitle_key": "subtitle",
+      "image_selector": "img[id^=content_image_], .wt_viewer img[alt='comic content']",
+      "image_attr": "data-src"
+    },
+    "rawdevart": {
+      "host": "rawdevart.art",
+      "search_path": "/spa/search?query={query}&page=1",
+      "directory_path": "/spa/manga/{id}",
+      "detail_path": "/spa/manga/{id}/{number}",
+      "search_key": "manga_list",
+      "title_key": "ja_manga_name",
+      "id_key": "manga_id",
+      "episodes_key": "chapters",
+      "number_key": "chapter_number",
+      "detail_key": "chapter_detail",
+      "content_key": "chapter_content",
+      "image_selector": "img[data-src]",
+      "image_attr": "data-src"
+    },
+    "thirteendl": {
+      "host": "13dl.me",
+      "search_path": "/search/{query}/",
+      "search_selector": "a.cluetip[href*='/dl/']",
+      "link_attr": "href",
+      "title_attr": "title",
+      "mirror_selector": "a[href]",
+      "mirror_attr": "href"
+    },
+    "mangazip": {
+      "host": "manga-zip.is",
+      "search_path": "/?s={query}",
+      "search_selector": "h2 a[rel=bookmark]",
+      "link_attr": "href",
+      "title_attr": "text",
+      "mirror_selector": "a[href]",
+      "mirror_attr": "href"
+    }
   }
 }

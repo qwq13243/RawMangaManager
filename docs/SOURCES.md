@@ -1,14 +1,16 @@
-# 源站与域名同步
+# 六源在线更新 · v2.5
 
-[返回主页](../README.md) · [查看域名表](../domains.json) · [下载原始 JSON](https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json) · [查看变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)
+[返回主页](../README.md) · [查看源站配置](../domains.json) · [下载原始 JSON](https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json) · [查看变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)
 
-![源站管理页，右上角可同步域名表，来源卡片可单独探测](screenshots/sources.png)
+**首次升级**　v2.4 及更早版本不会读取新增的四源规则。如果使用干净的 Git 检出，关闭软件并备份书库后，在项目的 main 分支执行 `git pull --ff-only origin main`。其他用户可按[安装说明](../README.md#安装与启动)升级到 v2.5 源码版。已有模型和漫画无需重新下载。旧版 EXE 仅替换 JSON 无法获得新功能。
+
+![源站管理页，右上角可同步源站规则，来源卡片可单独探测](screenshots/sources.png)
 
 ## 应该点哪个按钮？
 
 | 遇到的情况 | 建议操作 |
 | --- | --- |
-| KlManga 或 NicoManga 换了入口 | 点「同步远端 domains.json」，完成后对对应来源点「立即探测」 |
+| 需要立即同步最新配置 | 点「同步源站规则」，完成后对对应来源点「立即探测」 |
 | 想快速检查连接 | 点「全部连通检测」。连通不代表每一话都能读取 |
 | 首页可用，但搜不到作品或目录异常 | 源码版点「重新巡检」，查看失败分区，再核对同一作品是否有公开章节 |
 | 只有一部作品缺话 | 核对作品版本、番外、登录要求和公开范围。NAVER 可在详情页手动更新完整目录 |
@@ -16,7 +18,7 @@
 
 ## 哪些更新会自动生效？
 
-**KlManga、NicoManga** 使用同一份域名表。默认开启「启动后和请求失败时自动同步」，也可以在设置中关闭。若曾自定义「远端域名表 HTTPS 地址」，可将它恢复为下列地址。
+六个来源沿用同一地址。默认在启动后同步，已打开的程序可以手动同步，下一次查询就会使用新规则。KlManga 和 NicoManga 另有请求失败后的同步逻辑。若曾自定义「源站配置 HTTPS 地址」，可将它恢复为下列地址。
 
 ```text
 https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json
@@ -24,7 +26,16 @@ https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json
 
 程序检查表结构、内置域名规则及站点签名标识，将通过校验的配置写入本机 `config/domains_cache.json`。同步失败时保留原缓存。网站是否能正常提供目录还需要单独检查。
 
-**NAVER、Rawdevart、13DL、MANGA ZIP** 使用内置适配器。解析规则变动需要更新软件或源码。域名表只包含入口配置，不下发 Python 代码。
+| 来源 | 可以在线更新的内容 |
+| --- | --- |
+| KlManga、NicoManga | 已认可的候选域名及首选入口 |
+| NAVER | 搜索、今日连载、目录和正文接口路径，部分响应字段及首图与正文图片定位 |
+| Rawdevart | 搜索与目录接口、章节字段及图片定位，保留旧书库里的章节标识 |
+| 13DL、MANGA ZIP | 搜索路径、标题和链接属性、卷包镜像定位 |
+
+四个新增来源也能切换客户端预先认可的主机名。客户端只读取数据，不执行远端脚本。新增域名超出内置范围、协议变化或需要新解析算法时须升级客户端。自动同步依赖 GitHub Raw 可达。没有网络时会尝试使用上次通过校验的缓存或随客户端提供的规则。
+
+若新规则导致问题，可以在设置里先关闭自动同步，退出程序，将 `config/domains_cache.json` 改名留存后重启，暂时使用随软件提供的配置。修复发布后恢复自动同步。
 
 ## 巡检结果怎么看？
 
@@ -32,10 +43,10 @@ https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json
 - **观察** 表示发现跳转、样本变化或目录异常等情况。先检查备用样本，避免把搜索排名变化当成故障。
 - **失败** 表示该组可用样本均未通过。请保留来源、分区、时间和失败阶段，稍后重试。
 
-上图是初次打开的演示界面。最新检查结果来自各自电脑上的 `reports/latest.json`，此页不显示实时可用率。反馈问题时请隐去个人路径、书库、凭据和带签名的链接。
+上图是初次打开的演示界面。手动巡检保存在各自电脑的 `reports/client.json`，维护端定时巡检保存在 `reports/latest.json`，此页不显示实时可用率。反馈问题时请隐去个人路径、书库、凭据和带签名的链接。
 
-## 域名变更如何发布？
+## 规则变更如何发布？
 
-维护端完成七个巡检日的观察后，只有既有候选域名之间的切换才允许自动发布。候选变更须通过隔离测试、实网检查和应用后的复验。若已发布的变更需要回滚，会用新的提交恢复原配置。陌生域名需要人工核实。
+维护端完成七个巡检日的观察后，可发布既有候选域名切换或单个来源的兼容规则变更。候选变更须通过隔离测试、实网检查和应用后的复验。若已发布的变更需要回滚，会用新的提交恢复原配置。陌生域名需要人工核实。
 
-[维护与回滚步骤](V24.md) · [域名表的提交记录](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)
+[维护与回滚步骤](V24.md) · [配置提交记录](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)

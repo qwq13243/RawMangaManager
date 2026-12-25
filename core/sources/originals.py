@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 from core.http import fetch_bytes
-from core.sources.domain_sync import source_http_policy
+from core.sources.domain_sync import bundled_manifest, source_http_policy
+from core.sources.online_rules import DEFAULTS
 from core.sources.result import ChapterResult
 from fast_scrapers import BaseFastScraper
 
@@ -28,8 +29,16 @@ def https(url, pattern):
 class Original(BaseFastScraper):
     def __init__(self):
         super().__init__()
-        self.base_url = "https://" + self.base_domain
+        self.rules = dict(bundled_manifest().get("rules_v1", DEFAULTS)[self.source_name])
         self.last_check = ("unknown", "", "", 0)
+
+    @property
+    def base_domain(self):
+        return self.rules["host"]
+
+    @property
+    def base_url(self):
+        return "https://" + self.rules["host"]
 
     def get(self, url, *, html=False):
         target = https(urljoin(self.base_url, url), self.pattern)
@@ -96,28 +105,29 @@ class Original(BaseFastScraper):
 
 class Naver(Original):
     source_name = "naverko"
-    base_domain = "comic.naver.com"
     pattern = r"(?:m\.)?comic\.naver\.com"
     test_keyword = "화산귀환"
     download_policy_overrides = {"split_long_images": False, "concurrency": 2}
 
     def search(self, keyword, section="webtoon"):
+        rule = self.rules
         if section == "weekday":
             from datetime import timedelta
             day = datetime.now(timezone(timedelta(hours=9))).weekday()
             code = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[day]
-            rows = self.get("/api/webtoon/titlelist/weekday?week=" + code)["titleList"]
+            rows = self.get(rule["weekday_path"].format(day=code))[rule["weekday_key"]]
             rows = sorted(rows, key=lambda r: not r.get("up"))
             section = "webtoon"
         elif section in ("webtoon", "bestChallenge", "challenge"):
-            rows = self.get(f"/api/search/{section}?keyword=" + quote(keyword, safe="") + "&page=1")["searchList"]
+            path = rule["search_path"].format(section=section, query=quote(keyword, safe=""))
+            rows = self.get(path)[rule["search_key"]]
         else:
             raise ValueError("未知的韩漫分区")
         results = []
         for row in rows:
             if row.get("adult"):
                 continue
-            item = self.item(row["titleName"], f"{self.base_url}/{section}/list?titleId={int(row['titleId'])}",
+            item = self.item(row[rule["title_key"]], f"{self.base_url}/{section}/list?titleId={int(row['titleId'])}",
                              row.get("thumbnailUrl", ""))
             item["chapter_range"] = "  UP" if row.get("up") else ""
             results.append(item)
@@ -132,6 +142,7 @@ class Naver(Original):
         return https(cover, r"[\w.-]+\.pstatic\.net") if cover else None
 
     def directory(self, url, *, recent=False, cancelled=None):
+        rule = self.rules
         work = self.work_id(url)
         section = urlsplit(url).path.split("/")[1]
         if section not in ("webtoon", "bestChallenge", "challenge"):
@@ -141,11 +152,12 @@ class Naver(Original):
         while True:
             if cancelled and cancelled():
                 raise InterruptedError("已取消")
-            data = self.get(f"/api/article/list?titleId={work}&page={page}")
+            data = self.get(rule["directory_path"].format(id=work, page=page))
             info = data["pageInfo"]
             if int(data["titleId"]) != work or int(info["page"]) != page:
                 raise ValueError("章节分页不一致，保留原记录")
-            for row in data["articleList"]:
+            episodes = data[rule["episodes_key"]]
+            for row in episodes:
                 if row.get("charge") or row.get("thumbnailLock"):
                     continue
                 no = int(row["no"])
@@ -153,12 +165,12 @@ class Naver(Original):
                 date = ""
                 if re.fullmatch(r"\d{2}\.\d{2}\.\d{2}", published):
                     date = datetime.strptime(published, "%y.%m.%d").date().isoformat()
-                rows[no] = dict(title=f"Ch.{no} · {row['subtitle']}", source=self.source_name,
+                rows[no] = dict(title=f"Ch.{no} · {row[rule['subtitle_key']]}", source=self.source_name,
                                 url=f"{self.base_url}/{section}/detail?titleId={work}&no={no}",
                                 release_id=f"{work}/{no}", published_at=date)
             if recent or page >= int(info["totalPages"]):
                 break
-            if page >= 150 or not data["articleList"]:
+            if page >= 150 or not episodes:
                 raise ValueError("目录未完成，未覆盖原记录")
             page += 1
             time.sleep(0.22)
@@ -170,34 +182,41 @@ class Naver(Original):
         return None, self.directory(manga_url)
 
     def pages(self, url):
-        body = self.get(url, html=True)
-        images = body.select("img[id^=content_image_], .wt_viewer img[alt='comic content']")
-        return list(dict.fromkeys(https(n.get("data-src") or n.get("src", ""),
+        rule = self.rules
+        parsed = urlsplit(https(url, self.pattern))
+        match = re.fullmatch(r"/(webtoon|bestChallenge|challenge)/detail", parsed.path)
+        if not match:
+            raise ValueError("章节地址无效")
+        path = rule["detail_path"].format(section=match[1], id=self.work_id(url),
+                                          number=int(parse_qs(parsed.query)["no"][0]))
+        images = self.get(path, html=True).select(rule["image_selector"])
+        return list(dict.fromkeys(https(n.get(rule["image_attr"]) or n.get("src", ""),
                                         r"[\w.-]+\.pstatic\.net") for n in images))
 
 
 class Rawdevart(Original):
     source_name = "rawdevart"
-    base_domain = "rawdevart.art"
     pattern = r"(?:www\.)?rawdevart\.art"
     test_keyword = "キングダム"
     download_policy_overrides = {"concurrency": 2}
 
     def search(self, keyword):
-        rows = self.get("/spa/search?query=" + quote(keyword) + "&page=1")["manga_list"]
-        return [self.item(x.get("ja_manga_name") or x["manga_name"],
-                          f"{self.base_url}/g/ne{int(x['manga_id'])}", x.get("manga_cover_img") or "")
+        rule = self.rules
+        rows = self.get(rule["search_path"].format(query=quote(keyword, safe="")))[rule["search_key"]]
+        return [self.item(x.get(rule["title_key"]) or x["manga_name"],
+                          f"{self.base_url}/g/ne{int(x[rule['id_key']])}", x.get("manga_cover_img") or "")
                 for x in rows]
 
     def get_chapters_and_cover(self, manga_url):
         path = urlsplit(https(manga_url, self.pattern)).path
         mid = int(re.fullmatch(r"/g/ne(\d+)/?", path)[1])
-        data = self.get(f"/spa/manga/{mid}")
+        rule = self.rules
+        data = self.get(rule["directory_path"].format(id=mid))
         cover = data["detail"].get("manga_cover_img_full") or data["detail"].get("manga_cover_img")
         rows = []
         seen = set()
-        for x in data["chapters"]:
-            number = re.sub(r"\.0+$", "", str(x["chapter_number"]))
+        for x in data[rule["episodes_key"]]:
+            number = re.sub(r"\.0+$", "", str(x[rule["number_key"]]))
             if not re.fullmatch(r"\d+(?:\.\d+)?", number):
                 continue
             if number in seen:
@@ -212,12 +231,17 @@ class Rawdevart(Original):
         return self.get_chapters_and_cover(url)[0]
 
     def pages(self, url):
-        item = self.get(url)["chapter_detail"]
+        rule = self.rules
+        # Keep saved chapter identities stable when an API route changes.
+        match = re.fullmatch(r"/spa/manga/(\d+)/(\d+(?:\.\d+)?)/?", urlsplit(https(url, self.pattern)).path)
+        if not match:
+            raise ValueError("章节地址无效")
+        item = self.get(rule["detail_path"].format(id=match[1], number=match[2]))[rule["detail_key"]]
         base = (item.get("server") or self.base_url).rstrip("/") + "/"
-        html = BeautifulSoup(item["chapter_content"], "html.parser")
-        return list(dict.fromkeys(https(urljoin(base, tag["data-src"].lstrip("/")),
+        html = BeautifulSoup(item[rule["content_key"]], "html.parser")
+        return list(dict.fromkeys(https(urljoin(base, tag[rule["image_attr"]].lstrip("/")),
                                         r"(?:[\w-]+\.)*(?:rawuwu\.net|rawdevart\.art)")
-                                  for tag in html.select("img[data-src]")))
+                                  for tag in html.select(rule["image_selector"])))
 
 
 def volume_range(name):
@@ -229,10 +253,12 @@ def volume_range(name):
     return (low, high) if low <= high else None
 
 
-def volume_rows(soup, url, source):
+def volume_rows(soup, url, source, selector="a[href]", attr="href"):
     groups = {}
-    for node in soup.select("a[href]"):
-        href = urljoin(url, node["href"])
+    for node in soup.select(selector):
+        if not node.get(attr):
+            continue
+        href = urljoin(url, node[attr])
         parsed = urlsplit(href)
         if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username:
             continue
@@ -258,19 +284,26 @@ class VolumeIndex(Original):
     test_keyword = "キングダム"
 
     def search(self, keyword):
-        html = self.get(self.search_path.format(quote(keyword, safe="")), html=True)
+        rule = self.rules
+        html = self.get(rule["search_path"].format(query=quote(keyword, safe="")), html=True)
         out = {}
-        for a in html.select(self.selector):
-            url = urljoin(self.base_url, a["href"])
-            label = a.get("title") if self.source_name == "thirteendl" else ""
+        for a in html.select(rule["search_selector"]):
+            if not a.get(rule["link_attr"]):
+                continue
+            url = urljoin(self.base_url, a[rule["link_attr"]])
+            label = a.get(rule["title_attr"]) if rule["title_attr"] != "text" else ""
             title = label or a.get_text(" ", strip=True)
             if title and re.search(r"第?\d+(?:[-～〜]\d+)?巻|\bvol\b", title, re.I):
                 out[url] = self.item(title, url)
         return list(out.values())
 
     def get_chapters_and_cover(self, manga_url):
-        html = self.get(https(manga_url, self.pattern), html=True)
-        rows = volume_rows(html, manga_url, self.source_name)
+        rule = self.rules
+        parsed = urlsplit(https(manga_url, self.pattern))
+        if rule["host"] != DEFAULTS[self.source_name]["host"]:
+            manga_url = parsed._replace(netloc=rule["host"]).geturl()
+        html = self.get(manga_url, html=True)
+        rows = volume_rows(html, manga_url, self.source_name, rule["mirror_selector"], rule["mirror_attr"])
         if not rows:
             raise ValueError("未识别到带卷号的分卷链接，请在浏览器中核对")
         return None, rows
@@ -284,18 +317,12 @@ class VolumeIndex(Original):
 
 class ThirteenDL(VolumeIndex):
     source_name = "thirteendl"
-    base_domain = "13dl.me"
     pattern = r"(?:www\.|ww\d+\.)?13dl\.(?:me|app)"
-    search_path = "/search/{}/"
-    selector = "a.cluetip[href*='/dl/']"
 
 
 class MangaZip(VolumeIndex):
     source_name = "mangazip"
-    base_domain = "manga-zip.is"
     pattern = r"(?:www\.)?manga-zip\.is"
-    search_path = "/?s={}"
-    selector = "h2 a[rel=bookmark]"
 
 
 def add_originals(registry):
