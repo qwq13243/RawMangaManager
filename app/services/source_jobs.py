@@ -1,5 +1,4 @@
-"""Background source operations with the same lifetime rules as other jobs."""
-from core.task_guard import core_task_guard
+"""Background source operations with independent locking (never blocks catch-up/download/translate)."""
 from core.tasks import JobResult, JobSpec, resource_locks, task_center
 
 STARTUP_SYNC_ACTION = "startup-sync"
@@ -7,24 +6,19 @@ STARTUP_SYNC_KEY = f"source:{STARTUP_SYNC_ACTION}"
 
 
 def submit_source_job(action, label, operation):
+    """源站同步/探测使用独立 source 锁，不抢占全局 core_task_guard，绝不阻塞追更、下载与机翻。"""
     spec = JobSpec(key=f"source:{action}", label=label, exclusive_group="source")
 
     def run(ctx):
-        token, busy = core_task_guard.try_acquire(label)
-        if token is None:
-            return JobResult.failed(f"正在执行：{busy}")
         keys = ("source",)
+        if not resource_locks.acquire(keys, spec.key):
+            return JobResult.failed(resource_locks.conflict_for(keys))
         try:
-            if not resource_locks.acquire(keys, spec.key):
-                return JobResult.failed(resource_locks.conflict_for(keys))
-            try:
-                if ctx.cancelled:
-                    return JobResult.failed("已取消")
-                return operation(ctx)
-            finally:
-                resource_locks.release(keys, spec.key)
+            if ctx.cancelled:
+                return JobResult.failed("已取消")
+            return operation(ctx)
         finally:
-            core_task_guard.release(token)
+            resource_locks.release(keys, spec.key)
 
     return task_center.submit(spec, run)
 

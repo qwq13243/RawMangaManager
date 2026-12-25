@@ -153,53 +153,12 @@ class IndexTranslateAdapter:
         }
 
     def translate_text(self, request: TextRequest, ctx: RequestContext) -> str:
+        # 优先走流式 SSE 协议：B 站公网网关对非流式长响应有约 30s 静默 504 限制，
+        # 流式边吐 token 边返回可显著降低 504 超时概率，且取消时响应更快。
         cancel_check = (ctx.extra or {}).get("cancel_check")
         if cancel_check and cancel_check():
             return ""
-        url = self._endpoint(ctx)
-        timeout = float(request.timeout or 60.0)
-        session = requests.Session()
-        resp = None
-
-        def _abort():
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:      # noqa: BLE001
-                    pass
-            try:
-                session.close()
-            except Exception:      # noqa: BLE001
-                pass
-
-        try:
-            with CancelWatcher(cancel_check, _abort):
-                resp = session.post(
-                    url,
-                    headers=self._headers(ctx),
-                    json=self._payload(request, stream=False),
-                    timeout=(min(15.0, timeout), timeout),
-                    proxies=self._proxies(ctx),
-                )
-        except Exception:
-            if cancel_check and cancel_check():
-                return ""
-            raise
-        finally:
-            _abort()
-
-        if cancel_check and cancel_check():
-            return ""
-        if resp.status_code != 200:
-            raise ProviderError(f"Index-Translate 返回 HTTP {resp.status_code}: {resp.text[:200]}")
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise ProviderError("Index-Translate 返回空结果")
-        content = (choices[0].get("message") or {}).get("content")
-        if content is None:
-            raise ProviderError("Index-Translate 返回格式错误")
-        return _strip_think(str(content))
+        return self.translate_text_stream(request, ctx, cancel_check=cancel_check)
 
     def translate_text_stream(
         self,

@@ -66,7 +66,9 @@ def source_http_policy(policy: HttpPolicy, *, probe=False) -> HttpPolicy:
     timeout = policy.timeout
     if not probe:
         read = max(1, min(300, coerce_value("timeout", db.get_setting("timeout", "60"))))
-        timeout = min(timeout[0], read), float(read)
+        # 仅收紧超时，不把图片下载原本较短的 20~25s 读超时拉长成 60s（否则单张慢图会拖垮并发与停止速度）
+        eff_read = min(float(timeout[1]), float(read))
+        timeout = (min(float(timeout[0]), eff_read), eff_read)
     return replace(policy, proxy=db.get_setting("http_proxy", "").strip(), timeout=timeout)
 
 

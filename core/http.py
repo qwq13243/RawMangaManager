@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import logging
 import re
+import socket
 import ssl
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
 import requests
+import urllib3
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 
-from core.ratelimit import CancelWatcher
+from core.ratelimit import CancelWatcher, interruptible_sleep
 
 try:
     import truststore
@@ -50,8 +54,93 @@ class HttpPolicy:
         return self.timeout
 
 
+_active_conns: Dict[int, object] = {}
+_thread_cancel_checks: Dict[int, Callable[[], bool]] = {}
+
+
+def _abort_thread_connection(tid: int) -> None:
+    """强制关闭指定工作线程当前在途的底层 socket，立刻打断等待响应头/慢连接。"""
+    conn = _active_conns.get(tid)
+    if conn is None:
+        return
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:      # noqa: BLE001
+            pass
+        # Windows 下 sock.makefile() 会持有 _io_refs > 0，普通 sock.close() 不会立即触发 closesocket；
+        # 调用 _real_close() 可原子关闭底层 fd，立刻唤醒阻塞在 recv/select 上的线程且不会二次关闭。
+        raw_close = getattr(sock, "_real_close", None)
+        try:
+            if callable(raw_close):
+                raw_close()
+            else:
+                sock.close()
+        except Exception:      # noqa: BLE001
+            pass
+    try:
+        conn.close()
+    except Exception:      # noqa: BLE001
+        pass
+
+
+class _TrackableHTTPConnectionPool(urllib3.HTTPConnectionPool):
+    def _get_conn(self, timeout=None):
+        conn = super()._get_conn(timeout=timeout)
+        _active_conns[threading.get_ident()] = conn
+        return conn
+
+    def _put_conn(self, conn):
+        tid = threading.get_ident()
+        if _active_conns.get(tid) is conn:
+            _active_conns.pop(tid, None)
+        super()._put_conn(conn)
+
+
+class _TrackableHTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    def _get_conn(self, timeout=None):
+        conn = super()._get_conn(timeout=timeout)
+        _active_conns[threading.get_ident()] = conn
+        return conn
+
+    def _put_conn(self, conn):
+        tid = threading.get_ident()
+        if _active_conns.get(tid) is conn:
+            _active_conns.pop(tid, None)
+        super()._put_conn(conn)
+
+
+class _CancelAwareRetry(Retry):
+    """收到取消信号时立即中止 urllib3 重试与退避等待。"""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        cb = _thread_cancel_checks.get(threading.get_ident())
+        if cb and cb():
+            raise MaxRetryError(_pool, url or "", reason=error or RuntimeError("已取消"))
+        return super().increment(
+            method=method, url=url, response=response, error=error,
+            _pool=_pool, _stacktrace=_stacktrace,
+        )
+
+    def sleep(self, response=None):
+        cb = _thread_cancel_checks.get(threading.get_ident())
+        if cb is None:
+            return super().sleep(response=response)
+        if cb():
+            return
+        if response is not None:
+            retry_after = self.get_retry_after(response)
+            if retry_after:
+                interruptible_sleep(retry_after, cb)
+                return
+        backoff = self.get_backoff_time()
+        if backoff > 0:
+            interruptible_sleep(backoff, cb)
+
+
 class SystemTrustAdapter(HTTPAdapter):
-    """使用系统信任链，保留 Requests 对显式 CA 文件的支持。"""
+    """使用系统信任链，保留 Requests 对显式 CA 文件的支持，并支持在途连接即时取消。"""
 
     def __init__(self, **kwargs):
         if "truststore" in ssl.SSLContext.__module__.split("."):
@@ -64,6 +153,21 @@ class SystemTrustAdapter(HTTPAdapter):
             self._ssl_context = ssl.create_default_context()
             self.tls_backend = "Python SSL with system certificates"
         super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _TrackableHTTPConnectionPool,
+            "https": _TrackableHTTPSConnectionPool,
+        }
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        manager.pool_classes_by_scheme = {
+            "http": _TrackableHTTPConnectionPool,
+            "https": _TrackableHTTPSConnectionPool,
+        }
+        return manager
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
         host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
@@ -80,7 +184,7 @@ def build_session(headers: Optional[Mapping[str, str]] = None,
     session.headers.update({"User-Agent": DEFAULT_UA})
     if headers:
         session.headers.update(dict(headers))
-    retry = Retry(
+    retry = _CancelAwareRetry(
         total=policy.max_attempts,
         connect=policy.max_attempts,
         read=policy.max_attempts,
@@ -132,17 +236,39 @@ def fetch_bytes(session: requests.Session, url: str, *,
                 return content, ""
         except (requests.RequestException, ValueError) as error:
             logger.debug("分段下载失败，改用整图请求: %s", error)
+    tid = threading.get_ident()
+    active_resp = [None]
+
+    def _abort():
+        if active_resp[0] is not None:
+            try:
+                active_resp[0].close()
+            except Exception:      # noqa: BLE001
+                pass
+        _abort_thread_connection(tid)
+
+    if cancelled is not None:
+        _thread_cancel_checks[tid] = cancelled
     try:
         if cancelled and cancelled():
             return None, "已取消"
-        with request(session, "GET", url, policy=policy, headers=headers or None, stream=True,
-                     allow_redirects=allow_redirects) as response:
-            if not allow_redirects and 300 <= response.status_code < 400:
-                return None, "远端配置地址不允许重定向"
-            response.raise_for_status()
-            return _read_bytes(response, policy.max_bytes, cancelled), ""
-    except (requests.RequestException, ValueError) as error:
+        with CancelWatcher(cancelled, _abort):
+            with request(session, "GET", url, policy=policy, headers=headers or None, stream=True,
+                         allow_redirects=allow_redirects) as response:
+                active_resp[0] = response
+                if not allow_redirects and 300 <= response.status_code < 400:
+                    return None, "远端配置地址不允许重定向"
+                response.raise_for_status()
+                return _read_bytes(response, policy.max_bytes, cancelled), ""
+    except (requests.RequestException, ValueError, OSError) as error:
+        if cancelled and cancelled():
+            return None, "已取消"
         return None, f"{type(error).__name__}: {error}"
+    finally:
+        active_resp[0] = None
+        _active_conns.pop(tid, None)
+        if cancelled is not None:
+            _thread_cancel_checks.pop(tid, None)
 
 
 def _read_bytes(response: requests.Response, limit: int, cancelled=None) -> bytes:

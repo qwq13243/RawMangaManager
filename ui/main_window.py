@@ -55,9 +55,9 @@ class MainWindow(QMainWindow):
         self.refresh_grid()  # 初始化时加载漫画网格
         self._startup_domains_synced = False
         task_center.job_finished.connect(self._on_startup_source_sync)
+        # 不再在每次启动时自动查源站，需要时可在「源站管理」手动同步，避免干扰启动后的追更与下载
         self._startup_source_timer = QTimer(self, interval=2000, singleShot=True)
         self._startup_source_timer.timeout.connect(start_initial_domain_sync)
-        self._startup_source_timer.start()
     
     def init_ui(self):
         self.is_user_dragging = False

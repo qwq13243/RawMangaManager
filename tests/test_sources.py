@@ -781,6 +781,66 @@ def register_source(registry):
         assert not (installed / source.name).exists()
 
 
+def test_fetch_bytes_aborts_hung_headers_immediately_and_keeps_session_reusable():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from core.http import HttpPolicy, build_session, fetch_bytes
+
+    release_hang = threading.Event()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/hang":
+                release_hang.wait(timeout=15.0)
+                return
+            body = b"ok-bytes"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    policy = HttpPolicy(timeout=(5.0, 15.0), max_attempts=3, backoff=1.0)
+    session = build_session(policy=policy)
+    try:
+        cancelled = threading.Event()
+        threading.Timer(0.15, cancelled.set).start()
+        t0 = time.monotonic()
+        data, err = fetch_bytes(session, f"http://127.0.0.1:{port}/hang",
+                                policy=policy, cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - t0
+        assert data is None and "已取消" in err, f"应返回已取消，实际 data={data}, err={err}"
+        assert elapsed < 1.0, f"卡在等响应头阶段取消必须 <1s，实际 {elapsed:.2f}s"
+
+        # 取消后同一个 session 必须仍能正常下载下一张图
+        ok_data, ok_err = fetch_bytes(session, f"http://127.0.0.1:{port}/ok",
+                                      policy=policy, cancelled=lambda: False)
+        assert ok_data == b"ok-bytes" and ok_err == "", f"取消后复用 session 失败: {ok_data}, {ok_err}"
+    finally:
+        release_hang.set()
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_source_http_policy_does_not_inflate_short_image_timeout():
+    from core.http import HttpPolicy
+    from core.sources.domain_sync import source_http_policy
+
+    img_policy = HttpPolicy(timeout=(10.0, 20.0))
+    with patch("core.database.db.get_setting", side_effect=lambda k, d="": "60" if k == "timeout" else ""):
+        eff = source_http_policy(img_policy)
+        assert eff.timeout == (10.0, 20.0), f"60s 全局设置不应拉长 20s 图片超时: {eff.timeout}"
+    with patch("core.database.db.get_setting", side_effect=lambda k, d="": "12" if k == "timeout" else ""):
+        eff2 = source_http_policy(img_policy)
+        assert eff2.timeout == (10.0, 12.0), f"更短的全局超时应生效: {eff2.timeout}"
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
