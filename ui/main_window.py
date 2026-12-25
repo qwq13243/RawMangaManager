@@ -42,7 +42,7 @@ logger = logging.getLogger("manga.ui.main")
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("漫画管理器 v2.5")  # 添加窗口标题
+        self.setWindowTitle("漫画管理器 v1.0")  # 添加窗口标题
         self.resize(1200, 800)  # 设置默认窗口大小
         self._core_task_token = None
         self._core_task_name = None

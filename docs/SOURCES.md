@@ -1,8 +1,8 @@
-# 六源在线更新 · v2.5
+# 六源在线更新 · v1.0
 
 [返回主页](../README.md) · [查看源站配置](../domains.json) · [下载原始 JSON](https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json) · [查看变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)
 
-**首次升级**　v2.4 及更早版本不会读取新增的四源规则。如果使用干净的 Git 检出，关闭软件并备份书库后，在项目的 main 分支执行 `git pull --ff-only origin main`。其他用户可按[安装说明](../README.md#安装与启动)升级到 v2.5 源码版。已有模型和漫画无需重新下载。旧版 EXE 仅替换 JSON 无法获得新功能。
+**首次升级**　旧版本不会读取新增的四源规则。如果使用干净的 Git 检出，关闭软件并备份书库后，在项目的 main 分支执行 `git pull --ff-only origin main`。其他用户可按[安装说明](../README.md#安装与启动)升级到 v1.0 源码版。已有模型和漫画无需重新下载。旧版 EXE 仅替换 JSON 无法获得新功能。
 
 ![源站管理页，右上角可同步源站规则，来源卡片可单独探测](screenshots/sources.png)
 
