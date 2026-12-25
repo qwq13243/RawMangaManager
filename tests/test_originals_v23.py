@@ -73,6 +73,38 @@ class V23(unittest.TestCase):
         self.db.save_chapters(m, [late] + rows, "fixture")
         self.assertEqual(len(pending_releases(self.db)), 1)
         self.assertEqual(len(self.db.get_chapter_models(m)), 6)
+
+        # 已有下载水位线的老库追更漫画：即使 new_release=0，高于水位线的未下载章节与已下载待翻章节也应出现在追更清单中
+        m2 = self.db.add_manga(dict(zh="LegacyBook", folder="LegacyBook"))
+        self.db.save_chapters(m2, [
+            dict(title="第1話", url="https://example.org/l1"),
+            dict(title="第2話", url="https://example.org/l2"),
+        ], "klmanga")
+        ch_dir = self.lib / "LegacyBook" / "第1話" / "第1話"
+        ch_dir.mkdir(parents=True)
+        (ch_dir / "001.jpg").write_bytes(jpg())
+        tr_dir = self.lib / "LegacyBook" / "第1話" / "Trans_第1話"
+        tr_dir.mkdir(parents=True)
+        (tr_dir / "001.jpg").write_bytes(jpg())
+        caps = sorted(self.db.get_chapter_models(m2), key=lambda c: c.number)
+        self.db.repos.chapters.set_media_state(
+            caps[0].id, local_path=str(ch_dir), downloaded=1, total=1,
+            downloaded_pages=1, translated=1, translated_pages=1,
+        )
+        items = [r for r in pending_releases(self.db) if r["mid"] == m2]
+        self.assertEqual([(r["id"], r["stage"]) for r in items], [(caps[1].id, "download")])
+
+        # 下载第 2 话但尚未机翻时，追更清单应将其列为待机翻
+        ch2_dir = self.lib / "LegacyBook" / "第2話" / "第2話"
+        ch2_dir.mkdir(parents=True)
+        (ch2_dir / "001.jpg").write_bytes(jpg())
+        self.db.repos.chapters.set_media_state(
+            caps[1].id, local_path=str(ch2_dir), downloaded=1, total=1,
+            downloaded_pages=1, translated=0, translated_pages=0,
+        )
+        items2 = [r for r in pending_releases(self.db) if r["mid"] == m2]
+        self.assertEqual([(r["id"], r["stage"]) for r in items2], [(caps[1].id, "translate")])
+
         mid = self.db.add_manga(dict(zh="Fixture", folder="Fixture"))
         self.assertNotEqual(self.db.get_manga_detail(mid).folder, "Fixture")
 

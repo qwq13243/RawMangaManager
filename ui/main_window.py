@@ -147,8 +147,9 @@ class MainWindow(QMainWindow):
         self.btn_check_update = QPushButton("检查更新")
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
+        menu.addAction("一键追更（直接下载/翻译）", lambda: self.run_catch_up())
         menu.addAction("仅检查更新", lambda: self.run_check_update())
-        menu.addAction("查看上次清单", self._review_releases)
+        menu.addAction("查看追更清单", self._review_releases)
         menu.addAction("书库体检", self._scan_library)
         self.btn_check_update.setText("更多")
         self.btn_check_update.setMenu(menu)
@@ -1025,8 +1026,10 @@ class MainWindow(QMainWindow):
             self.catchup_dl_worker.start()
             if self.pending_trans_tasks:
                 self.start_next_trans_batch()
-            else:
+            elif getattr(self, "_plan_translate", True):
                 self.lbl_trans_status.setText("翻译情况: 等待下载完成一话后自动开始")
+            else:
+                self.lbl_trans_status.setText("翻译情况: 未勾选翻译")
         else:
             self.lbl_dl_status.setText("下载情况: 已是最新")
             self._mark_core_task_part_done("dl", seq)
