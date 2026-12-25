@@ -51,7 +51,8 @@
   `chapter_completion` / `FetchContext`）。
 - **result.py**：`ChapterResult`（ok / partial / failed / cancelled）。
 - **fetch.py**：HTTP 转发的兼容别名（实现在 `core/http.py`）。
-- **fast_scrapers.py**：三个源站的爬虫实现（KlManga / NicoManga / Rawkuma）。
+- **fast_scrapers.py**：KlManga 和 NicoManga 内置适配器实现；扩展入口由源站注册表管理。
+- **sources_plugins/**：本机导入的声明式规则或可信 Python 插件。不提交用户安装的插件。
 - **core/scrapers_registry.py**：旧注册表别名（`SCRAPERS`）。
 
 ## 翻译层

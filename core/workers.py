@@ -23,7 +23,7 @@ from PySide6.QtCore import Signal
 
 from core.database import db
 from core.db.parsing import parse_chapter_label
-from core.scrapers_registry import SCRAPERS
+from core.sources import registry
 from core.sources.result import count_pages
 from core.tasks import JobKind, JobResult, JobSpec, JobThread, task_center
 from core.utils import split_image_in_place
@@ -40,6 +40,9 @@ _KIND_BY_TASK = {
 }
 
 
+import uuid
+
+
 class WorkerThread(JobThread):
     """兼容旧接口的任务线程（task_type 分派），内部是统一任务。"""
 
@@ -50,7 +53,7 @@ class WorkerThread(JobThread):
     def __init__(self, task_type, kwargs, *, exclusive_group=None, key=None, label=""):
         kind = _KIND_BY_TASK.get(task_type, JobKind.MISC)
         spec = JobSpec(
-            key=key or f"{task_type}:{int(time.time() * 1000) % 10_000_000}",
+            key=key or f"{task_type}:{uuid.uuid4().hex}",
             kind=kind,
             payload=dict(kwargs or {}),
             exclusive_group=exclusive_group,
@@ -59,7 +62,14 @@ class WorkerThread(JobThread):
         super().__init__(spec)
         self.task_type = task_type          # 旧属性（UI 里有 isRunning() + task_type 判断）
         self.kwargs = kwargs or {}
-        task_center.register(self)
+        self.registered = task_center.register(self)
+
+    def start(self, *args):
+        if not self.registered:
+            self.error_signal.emit("任务未被接受，可能正在关闭或存在互斥任务")
+            return False
+        super().start(*args)
+        return True
 
     # ---- 进度：旧的 1 参信号 + 任务中心的 4 参信号 ----
     def _emit_progress(self, key, current, total, message):
@@ -83,17 +93,19 @@ class WorkerThread(JobThread):
     # ---------------- 搜索 ----------------
 
     def _task_search(self, ctx):
-        source_key = self.kwargs.get("source", "rawkuma")
-        scraper = SCRAPERS.get(source_key)
+        source_key = self.kwargs.get("source", "")
+        scraper = registry.get(source_key)
         if not scraper:
-            message = f"未知的源: {source_key}"
+            message = "未找到可用源站适配器，请检查源站管理"
             self.error_signal.emit(message)
-            return JobResult.failed(message)
+            return JobResult(ok=False, summary=message, details={"source": source_key})
 
         self.progress_signal.emit(f"正在 {source_key} 搜索: {self.kwargs['keyword']}...")
         found = 0
         try:
-            results = scraper.search(self.kwargs["keyword"])
+            section = self.kwargs.get("section")
+            results = (scraper.scraper.search(self.kwargs["keyword"], section=section)
+                       if source_key == "naverko" and section else scraper.search(self.kwargs["keyword"]))
         except Exception as error:      # noqa: BLE001
             logger.warning("搜索失败 source=%s", source_key, exc_info=True)
             self.error_signal.emit(str(error))
@@ -102,25 +114,8 @@ class WorkerThread(JobThread):
         for item in results:
             if ctx.cancelled:
                 break
-            try:
-                chapters = scraper.get_chapters(item["url"])
-                item["chapters_raw"] = chapters
-                item["chapter_count"] = len(chapters)
-                nums = []
-                for cap in chapters:
-                    match = re.search(r'(\d+(?:\.\d+)?)', cap.get("title", ""))
-                    if match:
-                        nums.append(float(match.group(1)))
-                if nums:
-                    low, high = min(nums), max(nums)
-                    item["chapter_range"] = f"{int(low) if low.is_integer() else low}-{int(high) if high.is_integer() else high}"
-                else:
-                    item["chapter_range"] = f"共{len(chapters)}章"
-            except Exception:      # noqa: BLE001
-                logger.warning("获取章节数失败: %s", item.get("url"), exc_info=True)
-                item["chapters_raw"] = []
-                item["chapter_count"] = 0
-                item["chapter_range"] = "无章节"
+            # Fetch a directory only when the user chooses a result.
+            item["chapter_range"] = item.get("chapter_range", "")
             found += 1
             self.finished_signal.emit({"type": "search_item", "item": item, "source": source_key})
 
@@ -130,21 +125,28 @@ class WorkerThread(JobThread):
     # ---------------- 章节列表 ----------------
 
     def _task_get_chapters(self, ctx):
-        source_key = self.kwargs.get("source", "rawkuma")
+        source_key = self.kwargs.get("source", "")
         url = self.kwargs.get("url", "")
         title = self.kwargs.get("title", "")
         if title:
             self.progress_signal.emit(f"正在检查: {title}")
-        scraper = SCRAPERS.get(source_key)
+        scraper = registry.get(source_key)
         if not scraper:
-            message = f"未知的源: {source_key}"
+            message = "未找到可用源站适配器，请检查源站管理"
             self.error_signal.emit(message)
-            return JobResult.failed(message)
+            return JobResult(ok=False, summary=message, details={"source": source_key})
         if not url:
             message = "缺少漫画链接，无法更新章节"
             self.error_signal.emit(message)
             return JobResult.failed(message)
-        chapters = scraper.get_chapters(url)
+        try:
+            chapters = (scraper.directory(url, cancelled=lambda: ctx.cancelled)
+                        if source_key == "naverko" else scraper.get_chapters(url))
+            if not chapters:
+                raise ValueError("没有可用章节，请检查是否需登录或改用其他来源")
+        except Exception as exc:
+            self.error_signal.emit(str(exc))
+            return JobResult.failed(str(exc))
         if ctx.cancelled:
             return JobResult(ok=False, summary="已取消")
         self.finished_signal.emit({"type": "chapters", "data": chapters, "source": source_key})
@@ -160,7 +162,7 @@ class WorkerThread(JobThread):
         manga_id = self.kwargs.get("manga_id")
         chapter_url = self.kwargs.get("chapter_url", "")
         os.makedirs(save_dir, exist_ok=True)
-        scraper = SCRAPERS.get(source_key)
+        scraper = registry.get(source_key)
         if not scraper:
             return JobResult.failed(f"未知的源: {source_key}")
         cover_path = scraper.download_manga_cover(manga_url, save_dir, chapter_url=chapter_url)
@@ -182,6 +184,7 @@ class WorkerThread(JobThread):
             if ctx.cancelled:
                 self.progress_signal.emit("[中断] 下载任务已被用户取消")
                 break
+            ctx.report(index - 1, total)
 
             if isinstance(cap_item, ChapterTask):
                 # 新口径：app.services.tasks 构建的任务对象（自带上下文，不用再查库）
@@ -217,7 +220,12 @@ class WorkerThread(JobThread):
             actual = count_pages(local_path)[0] if is_dl and local_path else 0
             expected = cap_item.page_total if isinstance(cap_item, ChapterTask) else (
                 cap_record["page_total"] if cap_record else 0)
-            if actual and actual >= expected:
+            if actual and actual >= expected and not isinstance(cap_item, ChapterTask):
+                from core.sources.integrity import decodes
+                from app.services.translation_state import iter_raw_images
+                if not all(decodes(p) for p in iter_raw_images(local_path)):
+                    actual = 0
+            if actual and actual >= expected and not isinstance(cap_item, ChapterTask):
                 skipped += 1
                 self.progress_signal.emit(f"{prefix}[跳过] {ch_str} 已存在")
                 continue
@@ -241,14 +249,17 @@ class WorkerThread(JobThread):
             self.progress_signal.emit(f"{prefix}[开始] {ch_str} - {resolved_key}")
 
             try:
-                result = scraper.download_chapter_result(
-                    manga_save_path=base_dir,
-                    chapter_title=safe_title,
-                    chapter_url=chapter_url,
-                    progress_callback=lambda curr, tot, msg, ch=ch_str, p=prefix: self.progress_signal.emit(f"{p}[{ch}] {msg}"),
-                    cancel_check=lambda: ctx.cancelled,
-                    dl_url=dl_url,
-                )
+                from core.sources.download import observe_transfers
+                with observe_transfers(lambda count: self.job_download_bytes.emit(self.spec.key, count)):
+                    result = scraper.download_chapter_result(
+                        manga_save_path=base_dir,
+                        chapter_title=safe_title,
+                        chapter_url=chapter_url,
+                        progress_callback=lambda curr, tot, msg, ch=ch_str, p=prefix: ctx.report(
+                            index - 1, total, f"{p}[{ch}] {curr}/{tot} {msg}"),
+                        cancel_check=lambda: ctx.cancelled,
+                        dl_url=dl_url,
+                    )
             except Exception as error:      # noqa: BLE001
                 logger.warning("章节下载异常 %s", ch_str, exc_info=True)
                 self.progress_signal.emit(f"{prefix}[错误] {ch_str} 下载发生异常: {error}")
@@ -262,10 +273,11 @@ class WorkerThread(JobThread):
                 self._finalize_chapter(cap_id, ch_str, prefix, manga_id, result)
                 done += 1
             elif result is not None and result.status == "partial" and result.dir:
+                partial_count = count_pages(str(result.dir))[0]
                 # 残缺章节：保留已下载的页，但不标记完成，下次可继续补全
                 db.repos.chapters.set_media_state(
                     cap_id, local_path=str(result.dir), downloaded=0,
-                    downloaded_pages=result.saved, total=max(result.expected, result.saved + 1))
+                    downloaded_pages=partial_count, total=max(result.expected, partial_count + 1))
                 failed += 1
                 failures.append(f"{ch_str}: 只下到 {result.saved}/{result.expected} 页")
                 self.progress_signal.emit(
@@ -285,9 +297,10 @@ class WorkerThread(JobThread):
 
             self.finished_signal.emit({"type": "progress", "id": cap_id, "manga_id": manga_id,
                                        "index": index, "total": total})
+            ctx.report(index, total)
 
         details = {"total": total, "ok": done, "failed": failed, "skipped": skipped,
-                   "failures": failures[:20]}
+                   "failures": failures[:20], "cancelled": ctx.cancelled}
         summary = f"完成 {done} / 失败 {failed} / 跳过 {skipped}（共 {total}）"
         if ctx.cancelled:
             summary = f"已取消（{summary}）"
@@ -297,17 +310,13 @@ class WorkerThread(JobThread):
     def _finalize_chapter(self, cap_id, ch_str, prefix, manga_id, result):
         """成功后的收尾：单张长图切分 + 写库（含页数）。"""
         saved_path = str(result.dir)
-        images = glob.glob(os.path.join(saved_path, "*.*"))
-        valid = [f for f in images if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp'))]
-        if len(valid) == 1:
-            self.progress_signal.emit(f"[{ch_str}] 检测到单张图，正在进行分割...")
-            split_image_in_place(valid[0])
         raw_pages, translated_pages = count_pages(saved_path)
         db.repos.chapters.set_media_state(
             cap_id, local_path=saved_path, downloaded=1,
             total=raw_pages, downloaded_pages=raw_pages,
             translated=int(translated_pages > 0 and translated_pages >= raw_pages),
             translated_pages=translated_pages)
+        db._database.execute("UPDATE chapters SET new_release=0 WHERE id=?", (cap_id,))
         self.progress_signal.emit(f"[成功] {ch_str} 保存至: {saved_path}")
 
 
@@ -321,7 +330,7 @@ class BatchUpdateWorker(JobThread):
     def __init__(self, exclusive_group="update_check", key="update_check"):
         super().__init__(JobSpec(key=key, kind=JobKind.UPDATE_CHECK,
                                  exclusive_group=exclusive_group, label="检查更新"))
-        task_center.register(self)
+        self.registered = task_center.register(self)
 
     def _emit_progress(self, key, current, total, message):
         if message:
@@ -345,22 +354,25 @@ class BatchUpdateWorker(JobThread):
             if not url:
                 continue
 
+            title = detail['title_zh'] or detail['title_jp'] or detail['title_romaji']
             scraper, source = registry.resolve_url(url)
             if scraper is None:
                 failed += 1
-                self.progress_signal.emit(f"跳过：无法识别来源（{url[:60]}）")
+                message = "该作品所属源站已停用，请在源站管理中导入兼容插件或更换源站"
+                logger.info("%s: %s", title, message)
+                self.progress_signal.emit(f"跳过：{title}：{message}")
                 continue
 
-            title = detail['title_zh'] or detail['title_jp'] or detail['title_romaji']
             self.progress_signal.emit(f"正在检查: {title}")
 
             try:
-                if source == "nicomanga" and hasattr(scraper, "canonical_manga_url"):
+                if scraper.capabilities.canonical_url and hasattr(scraper, "canonical_manga_url"):
                     canonical = scraper.canonical_manga_url(url, fallback_title=title)
                     if canonical and canonical != url:
                         url = canonical
 
-                chapters = scraper.get_chapters(url)
+                chapters = (scraper.directory(url, recent=True, cancelled=lambda: ctx.cancelled)
+                            if source == "naverko" else scraper.get_chapters(url))
                 if ctx.cancelled:
                     break
                 if chapters:
@@ -374,7 +386,9 @@ class BatchUpdateWorker(JobThread):
                     _, latest_number, latest_title = max(
                         (parse_chapter_label(chapter.get("title")) for chapter in chapters),
                         key=lambda entry: entry[0])
-                    self.progress_signal.emit(f"检查完成: {title}，目前最新章节为 {latest_number} - {latest_title}")
+                    if source in ("naverko", "mangazip", "thirteendl"):
+                        latest_title = chapters[0]["title"]
+                    self.progress_signal.emit(f"检查完成: {title} · {latest_title}，新增 {report.inserted} 条")
                     checked += 1
                     self.refresh_signal.emit()
                 else:

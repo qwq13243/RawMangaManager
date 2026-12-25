@@ -1,7 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
 
-datas = [('models', 'models')]
+project_root = Path(SPECPATH)
+datas = [(str(project_root / 'domains.json'), '.'), (str(project_root / 'ui' / 'assets'), 'ui/assets')]
+if (project_root / 'models').is_dir():
+    datas.append((str(project_root / 'models'), 'models'))
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('manga_ocr')
@@ -45,7 +49,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['kotori.ico'],
+    icon=str(project_root / 'kotori.ico') if (project_root / 'kotori.ico').is_file() else None,
 )
 coll = COLLECT(
     exe,

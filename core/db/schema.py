@@ -20,7 +20,7 @@ from typing import Callable, Dict, List
 
 from .connection import Database
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 _IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff')
 _ILLEGAL = re.compile(r'[\\/:*?"<>|]')
@@ -240,10 +240,35 @@ def _migrate_2_last_read_page(db: Database, report: MigrationReport) -> None:
         report.repaired["added_column.chapters.last_read_page"] = 1
 
 
+def _migrate_3_ux_and_timestamps(db: Database, report: MigrationReport) -> None:
+    for table, column, ddl in (
+        ("manga", "last_updated_at", "TEXT DEFAULT ''"),
+        ("manga", "last_read_chapter_id", "INTEGER DEFAULT 0"),
+        ("manga", "last_read_at", "TEXT DEFAULT ''"),
+        ("chapters", "published_at", "TEXT DEFAULT ''"),
+        ("chapters", "updated_at", "TEXT DEFAULT ''"),
+    ):
+        if _add_column_if_missing(db, table, column, ddl):
+            report.repaired[f"added_column.{table}.{column}"] = 1
+    with db.transaction() as cursor:
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_manga_last_read ON manga(last_read_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_manga_last_updated ON manga(last_updated_at DESC)")
+
+
+def _migrate_4_identity(db, report):
+    _add_column_if_missing(db, "chapters", "release_key", "TEXT DEFAULT NULL")
+    _add_column_if_missing(db, "chapters", "raw_title", "TEXT DEFAULT ''")
+    _add_column_if_missing(db, "chapters", "new_release", "INTEGER DEFAULT 0")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS rmm_release ON chapters(manga_id, release_key) WHERE release_key IS NOT NULL")
+    db.execute("UPDATE settings SET value='0' WHERE key='saber_auto_glossary'")
+
+
 MIGRATIONS: List[Migration] = [
     Migration(0, "基础表结构（settings / manga / chapters 及历史增量列）", _migrate_0_create_tables),
     Migration(1, "章节页数字段 + 查询索引 + 按磁盘真相修复媒体状态", _migrate_1_page_counts),
     Migration(2, "章节断点阅读页码字段 last_read_page", _migrate_2_last_read_page),
+    Migration(4, "稳定发布标识与订阅基线", _migrate_4_identity),
+    Migration(3, "章节更新时间与作品最近阅读记录", _migrate_3_ux_and_timestamps),
 ]
 
 
@@ -283,9 +308,8 @@ def migrate(db: Database, *, backup: bool = True) -> MigrationReport:
     """按 user_version 递进执行迁移；每步独立事务，失败即抛出。"""
     report = MigrationReport(from_version=current_version(db))
     pending = pending_migrations(db)
-    _ensure_bookkeeping(db)
 
-    has_data = False
+    has_data = table_exists(db, "settings") and bool(db.query_one("SELECT 1 FROM settings LIMIT 1"))
     if table_exists(db, "manga"):
         has_data = has_data or bool(db.query_one("SELECT 1 FROM manga LIMIT 1"))
     if table_exists(db, "chapters"):
@@ -293,16 +317,17 @@ def migrate(db: Database, *, backup: bool = True) -> MigrationReport:
     if pending and backup and has_data:
         try:
             report.backup_path = db.backup("pre-migrate-v%d" % (pending[0].version,))
-        except sqlite3.Error:
-            report.backup_path = ""
+        except sqlite3.Error as error:
+            raise RuntimeError("无法备份现有书库，已停止数据库迁移") from error
 
+    _ensure_bookkeeping(db)
     for migration in sorted(pending, key=lambda m: m.version):
-        migration.apply(db, report)
-        db.execute("INSERT OR REPLACE INTO schema_migrations (version, description, applied_at) "
-                   "VALUES (?, ?, ?)", (migration.version, migration.description, time.strftime("%Y-%m-%d %H:%M:%S")))
-        report.applied.append(f"v{migration.version}: {migration.description}")
-        db.connection().execute("PRAGMA user_version = %d" % int(max(migration.version, 0)))
-
+        with db.transaction(immediate=True):
+            migration.apply(db, report)
+            db.execute("INSERT OR REPLACE INTO schema_migrations (version, description, applied_at) "
+                       "VALUES (?, ?, ?)", (migration.version, migration.description, time.strftime("%Y-%m-%d %H:%M:%S")))
+            report.applied.append(f"v{migration.version}: {migration.description}")
+            db.connection().execute("PRAGMA user_version = %d" % int(max(migration.version, 0)))
     row = db.query_one("PRAGMA user_version")
     report.to_version = int(row[0]) if row else 0
     return report

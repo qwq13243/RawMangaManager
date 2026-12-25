@@ -106,7 +106,7 @@ class SaberConfig:
 
     @property
     def auto_glossary(self):
-        return db.get_setting('saber_auto_glossary', '1') == '1'
+        return db.get_setting('saber_auto_glossary', '0') == '1'
 
     @property
     def glossary_api_enabled(self):

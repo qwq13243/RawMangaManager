@@ -106,6 +106,7 @@ class JobThread(QThread):
     # 原来的 progress_signal / finished_signal（1 参 / 1 参），互不冲突
     job_progress = Signal(str, int, int, str)    # job key, current, total, message
     job_finished = Signal(str, object)           # job key, JobResult
+    job_download_bytes = Signal(str, object)
 
     def __init__(self, spec: JobSpec, runner: Optional[Callable[[JobContext], JobResult]] = None):
         super().__init__()
@@ -157,6 +158,9 @@ class JobThread(QThread):
         except Exception as error:      # noqa: BLE001  顶层兜底：任何异常都变成结构化结果
             logger.error("任务 %s 异常", self.spec.key, exc_info=True)
             result = JobResult.failed(f"{type(error).__name__}: {error}")
+        finally:
+            from core.database import release_worker_db
+            release_worker_db()
         if result is None:
             result = JobResult(ok=True)
         if self._cancel_event.is_set() and result.ok:
@@ -170,6 +174,7 @@ class TaskCenter(QObject):
 
     progress = Signal(str, int, int, str)    # key, current, total, message
     job_finished = Signal(str, object)       # key, JobResult
+    job_added = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -212,6 +217,7 @@ class TaskCenter(QObject):
             self._jobs[spec.key] = job
             if spec.exclusive_group:
                 self._groups[spec.exclusive_group] = spec.key
+        self.job_added.emit(job)
         job.start()
         return job
 
@@ -229,6 +235,7 @@ class TaskCenter(QObject):
         job.job_progress.connect(self.progress)
         job.job_finished.connect(lambda key, result: self._on_finished(key, result))
         job.finished.connect(lambda key=job.spec.key: self._cleanup(key))
+        self.job_added.emit(job)
         return True
 
     def _on_finished(self, key: str, result: JobResult) -> None:

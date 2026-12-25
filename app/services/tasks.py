@@ -120,7 +120,7 @@ class ChapterTask:
 
     def is_partial(self) -> bool:
         """知道总页数、但只下了一部分：还要继续补（磁盘实际生肉图数也计入，兼容本地导入章节旧库 page_downloaded=0）。"""
-        downloaded = max(self.page_downloaded, self.raw_images)
+        downloaded = self.raw_images if self.chapter_dir else max(self.page_downloaded, self.raw_images)
         return bool(self.page_total) and downloaded < self.page_total
 
     def ready_to_translate(self) -> bool:
@@ -481,7 +481,7 @@ def _needs_work(task: ChapterTask) -> bool:
 
 def _needs_url(task: ChapterTask) -> bool:
     """下载类动作必须有在线链接（本地导入的章节没有，只能跳过）。"""
-    return task.kind in (TaskKind.DOWNLOAD,) and not task.url
+    return task.kind is TaskKind.DOWNLOAD and (not task.url or task.source in ("mangazip", "thirteendl", "local"))
 
 
 def download_watermark(chapters: Iterable[Any], verify_disk: bool = True, *,

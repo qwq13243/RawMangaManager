@@ -1,14 +1,12 @@
 """源站注册表：来源识别与能力声明的唯一真源。
 
-旧实现里"这是哪个源"的判断写了三份（core/utils.guess_source_from_url、
-core/workers.BatchUpdateWorker、ui/dialogs.refresh_chapters），对未知 URL 的结论还不一致
-（空串 / rawkuma / rawkuma）；UI 的搜索源清单也是硬编码的三个字符串。
-现在统一走这里：新增一个源站 = 新增一个 SourceSpec + 注册，UI 自动出现。
+来源识别和搜索源清单都使用同一个注册表，未知源始终返回空结果。
 """
 from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -20,6 +18,8 @@ logger = logging.getLogger("manga.sources")
 @dataclass(frozen=True)
 class SourceCapabilities:
     search: bool = True
+    language: str = "ja"
+    acquisition: str = "pages"
     canonical_url: bool = False          # 是否需要 URL 规范化（nicomanga 的搜索式 URL）
     cover: bool = True
     direct_download: bool = False        # 是否有网盘/直链下载
@@ -31,7 +31,7 @@ class SourceCapabilities:
 class SourceSpec:
     key: str                             # "klmanga"（入库、日志用）
     label: str                           # "KlManga"（展示）
-    aliases: Tuple[str, ...] = ()        # 历史写法（"KlManga" / "Rawkuma"）
+    aliases: Tuple[str, ...] = ()        # 历史写法
     substring: Tuple[str, ...] = ()      # URL 里出现即认为属于该源
     capabilities: SourceCapabilities = field(default_factory=SourceCapabilities)
 
@@ -39,9 +39,11 @@ class SourceSpec:
 class SourceAdapter:
     """把现有的 scraper 包一层：统一入口 + 能力声明 + 来源匹配。"""
 
-    def __init__(self, spec: SourceSpec, scraper):
+    def __init__(self, spec: SourceSpec, scraper, origin="builtin", plugin_path=""):
         self.spec = spec
         self.scraper = scraper
+        self.origin = origin
+        self.plugin_path = plugin_path
 
     # ---- 身份 ----
     @property
@@ -88,23 +90,35 @@ class SourceAdapter:
 
 
 class SourceRegistry:
-    def __init__(self):
+    def __init__(self, plugins_dir=None):
         self._adapters: Dict[str, SourceAdapter] = {}
         self._aliases: Dict[str, str] = {}
         self._loaded = False
+        self._plugins_loaded = False
+        self._lock = threading.RLock()
+        self.plugins_dir = plugins_dir
+        self.plugin_errors: dict[str, str] = {}
 
     # ---- 注册 ----
-    def register(self, spec: SourceSpec, scraper) -> SourceAdapter:
-        adapter = SourceAdapter(spec, scraper)
+    def _register_adapter(self, adapter):
+        spec = adapter.spec
+        aliases = {value.strip().casefold() for value in (spec.key, spec.label, *spec.aliases)}
+        if spec.key in self._adapters or aliases.intersection(self._aliases):
+            raise ValueError(f"源站 key 或别名已存在：{spec.key}")
         self._adapters[spec.key] = adapter
-        self._aliases[spec.key.lower()] = spec.key
-        self._aliases[spec.label.lower()] = spec.key
-        for alias in spec.aliases:
-            self._aliases[alias.lower()] = spec.key
+        self._aliases.update(dict.fromkeys(aliases, spec.key))
         return adapter
+
+    def register(self, spec: SourceSpec, scraper, origin="builtin", plugin_path="") -> SourceAdapter:
+        with self._lock:
+            return self._register_adapter(SourceAdapter(spec, scraper, origin, plugin_path))
 
     def load_builtin(self) -> None:
         """惰性注册内置源站（避免 import 时就拉起整个爬虫栈）。"""
+        with self._lock:
+            self._load_builtin()
+
+    def _load_builtin(self):
         if self._loaded:
             return
         self._loaded = True
@@ -131,32 +145,98 @@ class SourceRegistry:
                                             host_pattern=NicoMangaFastScraper._HOST_PATTERN),
         ), FAST_SCRAPERS["nicomanga"])
 
-        self.register(SourceSpec(
-            key="rawkuma", label="Rawkuma", aliases=("Rawkuma",),
-            substring=("rawkuma.",),
-            capabilities=SourceCapabilities(search=False, direct_download=True,
-                                            host_pattern=r"rawkuma\.[a-z]+"),
-        ), FAST_SCRAPERS["rawkuma"])
+        from .originals import add_originals
+        add_originals(self)
+        from .domain_sync import domain_sync
+        domain_sync.apply_cache(tuple(self._adapters.values()))
+
+    def _plugins_path(self):
+        from pathlib import Path
+        from core.db import APP_ROOT
+        path = Path(self.plugins_dir or "sources_plugins")
+        return (APP_ROOT / path).resolve()
+
+    def load_plugins(self, plugins_dir=None):
+        from .plugin_loader import discover_plugins, dispose_plugin, load_plugin
+        with self._lock:
+            self.load_builtin()
+            if plugins_dir is not None:
+                self.plugins_dir = plugins_dir
+            self._plugins_loaded = True
+            folder = self._plugins_path()
+            for path in discover_plugins(folder):
+                if any(adapter.plugin_path == str(path) for adapter in self._adapters.values()):
+                    continue
+                adapter = None
+                try:
+                    adapter = load_plugin(path)
+                    self._register_adapter(adapter)
+                    self.plugin_errors.pop(path.name, None)
+                except (Exception, SystemExit) as error:
+                    if adapter is not None:
+                        dispose_plugin(adapter)
+                    self.plugin_errors[path.name] = str(error) or type(error).__name__
+                    logger.warning("忽略无法加载的源站插件 %s", path.name, exc_info=True)
+
+    def _forget_plugin(self, key):
+        from .plugin_loader import dispose_plugin
+        dispose_plugin(self._adapters.pop(key))
+        self._aliases = {alias: owner for alias, owner in self._aliases.items() if owner != key}
+
+    def reload_plugins(self):
+        with self._lock:
+            for adapter in list(self._adapters.values()):
+                if adapter.origin != "builtin":
+                    self._forget_plugin(adapter.key)
+            self.plugin_errors.clear()
+            self.load_plugins()
+
+    def import_plugin_file(self, src_path: str) -> SourceAdapter:
+        from pathlib import Path
+        from .plugin_loader import install_plugin
+        with self._lock:
+            if not self._plugins_loaded:
+                self.load_plugins()
+            return install_plugin(self, Path(src_path), self._plugins_path())
+
+    def remove_plugin(self, key: str) -> bool:
+        from pathlib import Path
+        with self._lock:
+            adapter = self.get(key)
+            if adapter is None or adapter.origin == "builtin":
+                return False
+            path = Path(adapter.plugin_path)
+            if path.parent != self._plugins_path():
+                raise ValueError("插件文件不在插件目录")
+            path.unlink(missing_ok=True)
+            self._forget_plugin(adapter.key)
+            self.plugin_errors.pop(path.name, None)
+            return True
+
+    def _ensure_loaded(self):
+        if not self._plugins_loaded:
+            self.load_plugins()
 
     # ---- 查询 ----
     def get(self, key_or_alias: str) -> Optional[SourceAdapter]:
         if not key_or_alias:
             return None
-        self.load_builtin()
-        resolved = self._aliases.get(str(key_or_alias).strip().lower())
-        return self._adapters.get(resolved) if resolved else None
+        with self._lock:
+            self._ensure_loaded()
+            resolved = self._aliases.get(str(key_or_alias).strip().casefold())
+            return self._adapters.get(resolved) if resolved else None
 
     def all(self) -> List[SourceAdapter]:
-        self.load_builtin()
-        return list(self._adapters.values())
+        with self._lock:
+            self._ensure_loaded()
+            return list(self._adapters.values())
 
     def searchable(self) -> List[SourceAdapter]:
         return [a for a in self.all() if a.capabilities.search]
 
     def resolve_url(self, url: str, hint: str = "") -> Tuple[Optional[SourceAdapter], str]:
         """按 URL 识别来源；识别不出时尝试用 hint（历史 source_site 字段）。"""
-        self.load_builtin()
-        for adapter in self._adapters.values():
+        for adapter in self.all():
             if adapter.matches_url(url):
                 return adapter, adapter.key
         if hint:
@@ -164,6 +244,10 @@ class SourceRegistry:
             if adapter is not None:
                 return adapter, adapter.key
         return None, ""
+
+
+def mutable_number_links(source):
+    return source.lower() in ("klmanga", "nicomanga")
 
 
 def needs_url_normalization(key: str) -> bool:

@@ -262,6 +262,15 @@ class DBHelper:
     def update_chapter_last_read_page(self, chapter_id, page):
         self.repos.chapters.set_last_read_page(chapter_id, page)
 
+    def touch_updated(self, manga_id, ts=None):
+        self.repos.manga.touch_updated(manga_id, ts)
+
+    def update_reading_progress(self, manga_id, chapter_id, page_idx):
+        return self.repos.manga.update_reading_progress(manga_id, chapter_id, page_idx)
+
+    def list_recent_reading(self, limit=2):
+        return self.repos.manga.list_recent_reading(limit)
+
     def add_local_chapter(self, manga_id, chapter_str, title_original, local_path, source_site="local"):
         return self.repos.chapters.add_local(manga_id, chapter_str, title_original, local_path, source_site)
 
@@ -297,6 +306,12 @@ def set_db(instance) -> None:
     """替换单例（测试/工具用：指向临时库）。"""
     global _db_instance
     _db_instance = instance
+
+
+def release_worker_db():
+    database = getattr(_db_instance, "_database", None)
+    if database is not None:
+        database.close_thread_connection()
 
 
 def reset_db() -> None:

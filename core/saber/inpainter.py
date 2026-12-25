@@ -274,7 +274,7 @@ def inpaint_bubbles(image_pil, bubble_coords, method='solid', fill_color=DEFAULT
                 if np.mean(np.array(repaired_img)) < 1.0:
                     msg = "LAMA 修复返回了全黑图像，视为失败。"
                     logger.error(msg)
-                    print(msg)
+                    logger.info(msg)
                     inpainting_successful = False
                 else:
                     result_img = repaired_img
@@ -285,10 +285,10 @@ def inpaint_bubbles(image_pil, bubble_coords, method='solid', fill_color=DEFAULT
             else:
                 msg = "LAMA 修复执行失败，未返回结果。将回退。"
                 logger.error(msg)
-                print(msg)
+                logger.info(msg)
         except Exception as e:
              logger.error(f"LAMA 修复过程中出错: {e}", exc_info=True)
-             print(f"LAMA 修复过程中出错: {e}")
+             logger.info(f"LAMA 修复过程中出错: {e}")
              logger.debug("LAMA 出错，回退到纯色填充")
 
     should_do_solid_fill = (method == 'solid') or (method == 'lama' and not inpainting_successful)

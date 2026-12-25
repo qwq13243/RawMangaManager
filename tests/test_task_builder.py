@@ -164,9 +164,9 @@ def test_criteria_filtering():
                           criteria=FilterCriteria(keywords="第9話"))
     assert [t.chapter_str for t in keyword] == ["Ch.9"]
 
-    by_source = build_tasks([_row(2, source="rawkuma"), _row(1)], TaskKind.DOWNLOAD,
+    by_source = build_tasks([_row(2, source="mock_source"), _row(1)], TaskKind.DOWNLOAD,
                             Scope.PENDING, context=CONTEXT,
-                            criteria=FilterCriteria(sources=frozenset({"rawkuma"})))
+                            criteria=FilterCriteria(sources=frozenset({"mock_source"})))
     assert [t.chapter_str for t in by_source] == ["Ch.2"]
 
 
@@ -189,10 +189,10 @@ def test_chapter_task_shapes_for_workers():
 
 
 def test_positional_tuple_fallback():
-    row = (11, "Ch.11", "标题", "https://x/11", 1, "D:/p", "rawkuma", 0, 0, 11.0)
+    row = (11, "Ch.11", "标题", "https://x/11", 1, "D:/p", "mock_source", 0, 0, 11.0)
     task = to_chapter_task(row, TaskKind.DOWNLOAD, CONTEXT)
     assert task.chapter_id == 11 and task.chapter_str == "Ch.11" and task.is_downloaded
-    assert task.source == "rawkuma" and task.chapter_num == 11.0
+    assert task.source == "mock_source" and task.chapter_num == 11.0
 
 
 def test_summarize_and_empty_inputs():
@@ -279,6 +279,10 @@ def test_translate_watermark_uses_latest_translated_chapter():
         row._data["page_total"] = pages
         row._data["page_downloaded"] = pages
         row._data["page_translated"] = pages if translated else 0
+        if not translated:
+            for page in range(pages):
+                with open(os.path.join(row._data["local_path"], f"{page:03d}.jpg"), "wb") as f:
+                    f.write(b"x")
         if translated:
             title = row._data["title_original"]
             raw_dir = os.path.join(library, title, title)
@@ -391,8 +395,13 @@ def test_partial_translation_is_not_done_and_continues():
     assert translate_watermark([db_partial], base_dir=empty_library) is None, \
         "库里 10/20 页不算翻完"
     empty_context = TaskContext(base_dir=empty_library, manga_title="Manga", manga_id=7)
+    assert not build_tasks([db_partial], TaskKind.TRANSLATE, Scope.PENDING,
+                           context=empty_context), "缺失原图时不能机翻"
+    for page in range(20):
+        with open(os.path.join(db_partial._data["local_path"], f"{page:03d}.jpg"), "wb") as f:
+            f.write(b"x")
     assert build_tasks([db_partial], TaskKind.TRANSLATE, Scope.PENDING,
-                       context=empty_context), "没翻完的章节要留在翻译队列里"
+                       context=empty_context), "恢复原图后允许继续机翻"
 
 
 def test_nicomanga_legacy_number_does_not_hide_new_chapters():

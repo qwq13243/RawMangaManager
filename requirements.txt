@@ -1,11 +1,6 @@
-# ============ 运行时（下载 / 界面 / 几何）============
-PySide6
-requests>=2.32.4
-truststore>=0.10
-urllib3
-beautifulsoup4
-gdown>=6.0.0
-Pillow
+-r requirements-runtime.txt
+
+# ============ 翻译图像处理 / 几何 ============
 numpy
 opencv-python
 shapely          # core/saber/data_types.py：气泡多边形/最小包围矩形几何运算

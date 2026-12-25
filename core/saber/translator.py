@@ -851,6 +851,9 @@ def run_glossary_llm_call(system_prompt: str, user_prompt: str, *,
                 and (g_provider != "custom" or g_url)):
             use_dedicated = True
 
+    if saber_config.glossary_api_enabled and not use_dedicated:
+        logger.warning("术语专用配置不完整，跳过本次术语提取")
+        return ""
     if use_dedicated:
         provider = saber_config.glossary_provider
         api_key = (saber_config.glossary_api_key or "").strip()

@@ -93,8 +93,10 @@ class DomainResolver:
         self._validator = validator
         self._clock = clock
         self._lock = threading.RLock()
+        self._probe_lock = threading.Lock()
 
         self.domain = ""
+        self.preferred = ""
         self.ready = False
         self.known: List[str] = []
         self.last_probe_at = 0.0
@@ -133,13 +135,23 @@ class DomainResolver:
     def remember_url(self, url: str) -> bool:
         return self.remember(self.extract(url))
 
+    def update_seeds(self, seeds: Sequence[str], preferred: str = "") -> None:
+        with self._lock:
+            preferred = self.extract(preferred)
+            ordered = tuple(dict.fromkeys(self.extract(item) for item in (preferred, *seeds, *self.seeds)))
+            self.seeds = tuple(item for item in ordered if item)
+            self.preferred = preferred
+
+    def reset_cooldown(self) -> None:
+        with self._lock:
+            self.last_failed = False
+            self.last_probe_at = 0.0
+
     # ---------- 候选 ----------
     def candidates(self, seed_host: str = "", current: str = "",
                    extra: Iterable[str] = ()) -> List[str]:
-        pool = [self.domain, current, seed_host]
-        pool.extend(extra or ())
-        pool.extend(self.known)
-        pool.extend(self.seeds)
+        with self._lock:
+            pool = [self.preferred, self.domain, current, seed_host, *(extra or ()), *self.known, *self.seeds]
         ordered: List[str] = []
         seen = set()
         for item in pool:
@@ -184,31 +196,35 @@ class DomainResolver:
 
     def resolve(self, seed_host: str = "", *, current: str = "",
                 extra: Iterable[str] = (), force: bool = False,
-                excluded: Iterable[str] = ()) -> DomainResolution:
+                excluded: Iterable[str] = (), cancelled=None) -> DomainResolution:
         """确保有一个可用域名；有缓存就直接用（不发请求）。"""
-        with self._lock:
-            excluded = set(excluded)
-            if self.domain in excluded:
-                self.ready = False
-            if self.domain and self.ready and not force:
-                return DomainResolution(domain=self.domain, reused=True)
-            now = self._clock()
-            if (not force) and self.last_failed and (now - self.last_probe_at) < self.cooldown:
-                # 冷却期内不再探测：避免每个请求都狂探一轮
-                return DomainResolution(reused=True)
-
-            self.last_probe_at = now
+        with self._probe_lock:
+            with self._lock:
+                excluded = set(excluded)
+                if self.domain in excluded:
+                    self.ready = False
+                if self.domain and self.ready and not force:
+                    return DomainResolution(domain=self.domain, reused=True)
+                now = self._clock()
+                if (not force) and self.last_failed and (now - self.last_probe_at) < self.cooldown:
+                    return DomainResolution(reused=True)
+                self.last_probe_at = now
             probes: List[DomainProbe] = []
             candidates = [domain for domain in self.candidates(seed_host, current, extra)
                           if domain not in excluded]
             for domain in candidates[:self.probe_limit]:
+                if cancelled and cancelled():
+                    return DomainResolution(probes=tuple(probes))
                 probe = self.probe_one(domain)
                 probes.append(probe)
                 if probe.ok and probe.resolved not in excluded and self.remember(probe.resolved):
-                    self.last_round = DomainResolution(domain=self.domain, probes=tuple(probes))
-                    return self.last_round
-            self.last_failed = True
-            self.last_round = DomainResolution(probes=tuple(probes))
+                    with self._lock:
+                        self.last_round = DomainResolution(domain=probe.resolved, probes=tuple(probes))
+                        return self.last_round
+            with self._lock:
+                self.last_failed = True
+                self.ready = False
+                self.last_round = DomainResolution(probes=tuple(probes))
             logger.warning("%s 域名探测失败（试了 %d 个候选）", self.label, len(probes))
             return self.last_round
 
@@ -217,6 +233,7 @@ class DomainResolver:
         with self._lock:
             return {"domain": self.domain, "ready": self.ready, "known": list(self.known),
                     "probes_total": self.probes_total,
+                    "last_probe_at": self.last_probe_at,
                     "last_round_probes": self.last_round.attempts,
                     "last_round_seconds": round(self.last_round.elapsed, 3),
                     "cooldown_left": max(0.0, round(

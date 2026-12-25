@@ -2,24 +2,32 @@ import os
 import time
 import logging
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-                               QPushButton, QScrollArea, QGridLayout, QSizePolicy, QDialog, QMessageBox)
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont, QIcon, QCursor, QPixmap
+                               QPushButton, QScrollArea, QGridLayout, QDialog, QMessageBox,
+                               QButtonGroup, QLineEdit, QStackedWidget)
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Slot
+from PySide6.QtGui import QCursor, QKeySequence, QPixmap, QShortcut
 
 from core.database import db
-from core.tasks import (download_lock_keys, is_alive, resource_locks, task_center,
+from core.db.models import MangaChapterSummary
+from core.tasks import (JobKind, download_lock_keys, is_alive, resource_locks, task_center,
                         translate_lock_keys)
 from core.workers import WorkerThread, BatchUpdateWorker
 from core.task_guard import core_task_guard
 from app.services.covers import CoverService
+from app.services.queue_service import QueueService
+from app.services.source_jobs import STARTUP_SYNC_KEY, start_initial_domain_sync
+from app.services.source_service import SourceService
 from app.services.tasks import (ChapterTask, Scope, TaskContext, TaskKind,
                                 build_tasks, download_watermark, stale_downloaded,
                                 to_translate_payloads)
 from ui.i18n import tr
-from core.utils import generate_white_cover, resolve_cover_path, guess_source_from_url, manga_folder_path
+from core.utils import resolve_cover_path, guess_source_from_url, manga_folder_path
 from ui.theme import Palette, card_style, current as current_theme
 from ui.widgets import DraggableCard, MangaGridWidget
-from ui.dialogs import SettingsDialog, AddMangaDialog, DetailDialog
+from ui.dialogs import AddMangaDialog
+from ui.views.library_view import LibraryView
+from ui.views.transitions import fade_in
+from ui.visuals import add_shadow, line_icon, rounded_cover
 
 # 注意：不要在这里 import 翻译链路（saber_api_client → pipeline → torch/transformers/manga_ocr），
 # 它会让启动慢 9 秒左右；改成真正要翻译时再在函数内 import（见 start_next_trans_batch）。
@@ -34,7 +42,7 @@ logger = logging.getLogger("manga.ui.main")
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("漫画管理器")  # 添加窗口标题
+        self.setWindowTitle("漫画管理器 v2.4")  # 添加窗口标题
         self.resize(1200, 800)  # 设置默认窗口大小
         self._core_task_token = None
         self._core_task_name = None
@@ -45,97 +53,214 @@ class MainWindow(QMainWindow):
         self._cover_service.coverReady.connect(self._on_cover_ready)
         self.init_ui()
         self.refresh_grid()  # 初始化时加载漫画网格
+        self._startup_domains_synced = False
+        task_center.job_finished.connect(self._on_startup_source_sync)
+        self._startup_source_timer = QTimer(self, interval=2000, singleShot=True)
+        self._startup_source_timer.timeout.connect(start_initial_domain_sync)
+        self._startup_source_timer.start()
     
     def init_ui(self):
-        central = QWidget()
+        self.is_user_dragging = False
+        self.queue = QueueService(parent=self)
+        self._pages = {}
+        self._detail = None
+        self._nav = {}
+
+        central = QWidget(objectName="workspace")
+        shell = QHBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
         self.setCentralWidget(central)
-        
-        self.is_user_dragging = False # 初始化拖拽状态标志
-        
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(15, 15, 15, 15)
+        sidebar = QWidget(objectName="sidebar")
+        sidebar.setFixedWidth(_THEME.sidebar_width)
+        navigation = QVBoxLayout(sidebar)
+        navigation.setContentsMargins(10, 0, 10, 14)
+        navigation.setSpacing(4)
+        brand_bar = QWidget()
+        brand_bar.setFixedHeight(_THEME.topbar_height)
+        branding = QHBoxLayout(brand_bar)
+        branding.setContentsMargins(4, 0, 0, 0)
+        branding.setSpacing(5)
+        mark = QLabel(objectName="brandMark", alignment=Qt.AlignCenter)
+        mark.setPixmap(line_icon("book", "#FFFFFF").pixmap(QSize(17, 17), 2))
+        mark.setFixedSize(25, 25)
+        branding.addWidget(mark)
+        branding.addWidget(QLabel("RawMangaManager", objectName="brand"), 1)
+        navigation.addWidget(brand_bar)
+        navigation.addSpacing(27)
+        group = QButtonGroup(sidebar)
+        for key, label in (("library", "书库总览"), ("queue", "下载管理"),
+                           ("sources", "源站管理"), ("settings", "设置")):
+            if key == "settings":
+                navigation.addStretch()
+            button = QPushButton(line_icon(key), label)
+            button.setAccessibleName(label)
+            button.setProperty("nav", True)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _=False, name=key: self.navigate(name))
+            group.addButton(button)
+            navigation.addWidget(button)
+            self._nav[key] = button
+        shell.addWidget(sidebar)
 
-        # --- 顶部：标题与操作按钮 ---
-        header = QHBoxLayout()
-        lbl_title = QLabel("📚 我的漫画库")
-        lbl_title.setFont(QFont("Segoe UI", 16, QFont.Bold))
-        
-        btn_catch_up = QPushButton("⚡ 一键追更")
-        btn_catch_up.setStyleSheet("background: #FFF3E0; border-color: #FFCC80; font-weight: bold;")
-        btn_catch_up.clicked.connect(self.run_catch_up)
-        
-        self.btn_check_update = QPushButton("🔄 检查更新")
-        self.btn_check_update.setStyleSheet("background: #E8F5E9; border-color: #A5D6A7; font-weight: bold;")
-        self.btn_check_update.clicked.connect(self.run_check_update)
+        content = QVBoxLayout()
+        content.setSpacing(0)
+        topbar = QWidget(objectName="topbar")
+        topbar.setFixedHeight(_THEME.topbar_height)
+        top = QHBoxLayout(topbar)
+        top.setContentsMargins(24, 0, 24, 0)
+        self.library_search = QLineEdit(objectName="librarySearch")
+        self.library_search.setPlaceholderText("搜索书库（Ctrl+K）")
+        self.library_search.addAction(line_icon("search"), QLineEdit.LeadingPosition)
+        self.library_search.setAccessibleName("搜索书库标题（中文 / 日文 / 罗马音）")
+        self.library_search.setClearButtonEnabled(True)
+        self.library_search.setMaximumWidth(420)
+        self.library_search.textChanged.connect(self._search_library)
+        top.addStretch()
+        top.addWidget(self.library_search, 1)
+        top.addStretch()
+        self._search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._search_shortcut.activated.connect(self.library_search.setFocus)
+        content.addWidget(topbar)
+        body = QVBoxLayout()
+        body.setContentsMargins(20, 12, 20, 8)
+        self.stack = QStackedWidget()
+        body.addWidget(self.stack, 1)
+        content.addLayout(body, 1)
+        shell.addLayout(content, 1)
 
-        # 新增停止按钮
-        self.btn_stop = QPushButton("⏹ 停止任务")
-        self.btn_stop.setStyleSheet("background: #FFEBEE; border-color: #EF9A9A; font-weight: bold; color: #C62828;")
+        self.library = LibraryView()
+        self.library.changed.connect(self.refresh_grid)
+        self.library.resume.connect(self._resume_book)
+        self._pages["library"] = self.library
+        self.stack.addWidget(self.library)
+        self._nav["library"].setChecked(True)
+
+        header = self.library.actions
+        self.source_health = QPushButton("○ 源站待检测")
+        self.source_health.clicked.connect(lambda: self.navigate("sources"))
+        header.addWidget(self.source_health)
+        catch_up = QPushButton("检查并追更")
+        catch_up.setProperty("primary", True)
+        catch_up.clicked.connect(lambda: self.run_check_update(review=True))
+        header.addWidget(catch_up)
+        self.btn_check_update = QPushButton("检查更新")
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.addAction("仅检查更新", lambda: self.run_check_update())
+        menu.addAction("查看上次清单", self._review_releases)
+        menu.addAction("书库体检", self._scan_library)
+        self.btn_check_update.setText("更多")
+        self.btn_check_update.setMenu(menu)
+        header.addWidget(self.btn_check_update)
+        self.btn_stop = QPushButton("停止任务")
         self.btn_stop.clicked.connect(self.stop_all_tasks)
         self.btn_stop.setEnabled(False)
-        
-        btn_new = QPushButton("➕ 新建漫画")
-        btn_new.setStyleSheet("background: #E3F2FD; border-color: #90CAF9; font-weight: bold;")
-        btn_new.clicked.connect(self.open_add)
-        
-        btn_settings = QPushButton("⚙️ 设置")
-        btn_settings.clicked.connect(self.open_settings)
-        
-        header.addWidget(lbl_title)
-        header.addStretch() # 标题和按钮之间增加弹簧
-        header.addWidget(btn_catch_up)
-        header.addWidget(self.btn_check_update)
         header.addWidget(self.btn_stop)
-        header.addWidget(btn_new)
-        header.addWidget(btn_settings)
-        
-        # --- 中部：滚动区域 ---
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
+        subscribe = QPushButton("＋ 添加订阅")
+        subscribe.clicked.connect(self.open_add)
+        header.addWidget(subscribe)
+        header.addWidget(self.library.sort)
+
+        self.scroll = QScrollArea(widgetResizable=True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        
+        self.scroll.viewport().installEventFilter(self)
         self.container = MangaGridWidget()
-        # 连接信号
         self.container.orderChanged.connect(self.on_drag_reorder)
         self.container.dragMovedSignal.connect(self.on_drag_move_preview)
-        
         self.grid_layout = QGridLayout(self.container)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        # 设置更紧凑的间距
-        self.grid_layout.setSpacing(15) 
+        self.grid_layout.setContentsMargins(0, 4, 0, 12)
+        self.grid_layout.setSpacing(_METRICS.spacing)
         self.scroll.setWidget(self.container)
-        
-        # --- 底部：信息栏 ---
-        footer_layout = QVBoxLayout()
-        footer_layout.setSpacing(2)
-        
-        self.lbl_dl_status = QLabel("下载情况: 空闲")
-        self.lbl_dl_status.setStyleSheet("color: #00509E; font-weight: bold; padding: 2px;")
-        # Allow expanding
-        self.lbl_dl_status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        
-        self.lbl_trans_status = QLabel("翻译情况: 空闲")
-        self.lbl_trans_status.setStyleSheet("color: #00509E; font-weight: bold; padding: 2px;")
-        # Allow expanding
-        self.lbl_trans_status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        
-        # 新增：服务器状态指示灯
-        # 移除服务器状态指示灯逻辑
-        
-        footer_layout.addWidget(self.lbl_dl_status)
-        h_trans = QHBoxLayout()
-        h_trans.addWidget(self.lbl_trans_status)
-        h_trans.addStretch()
-        footer_layout.addLayout(h_trans)
+        self.library.body.addWidget(self.scroll, 1)
+        self.lbl_dl_status = QLabel("下载：空闲", objectName="secondary")
+        self.lbl_trans_status = QLabel("机翻：空闲", objectName="secondary")
+        footer = QHBoxLayout()
+        footer.addWidget(self.lbl_dl_status, 1)
+        footer.addWidget(self.lbl_trans_status, 1)
+        self.library.body.addLayout(footer)
+        self.queue.changed.connect(self._queue_badge)
+        self.library.refresh_recent()
 
-        layout.addLayout(header)
-        layout.addWidget(self.scroll, 1) # 让中间区域占据主要空间
-        layout.addLayout(footer_layout)
-        
-        # 移除服务器状态检测定时器
-        # self.server_check_timer = QTimer(self)
-        # self.server_check_timer.timeout.connect(self.run_server_check)
-        # self.server_check_timer.start(5000) # 每5秒检测一次
+    def _search_library(self):
+        if self.stack.currentWidget() is not self.library:
+            self.navigate("library")
+        else:
+            self.refresh_grid()
+
+    def _queue_badge(self):
+        count = sum(item.state in ("waiting", "running") for item in self.queue.snapshot())
+        suffix = f"  ·  {count}" if count else ""
+        self._nav["queue"].setText(f"下载管理{suffix}")
+
+    def _source_health(self, statuses):
+        unhealthy = any(item.status in ("error", "cooldown") for item in statuses)
+        measured = any(item.status == "online" for item in statuses)
+        label = "○ 域名已同步 · 待检测" if self._startup_domains_synced else "○ 源站待检测"
+        if unhealthy:
+            label = "● 部分源站异常"
+        elif measured:
+            label = "● 源站正常" if all(item.status in ("online", "unsupported") for item in statuses) else "● 部分源站正常"
+        self.source_health.setText(label)
+        color = _PALETTE.status_warn if unhealthy else _PALETTE.status_ok if measured else _PALETTE.text_muted
+        self.source_health.setStyleSheet(f"border-color: {color};")
+
+    @Slot(str, object)
+    def _on_startup_source_sync(self, key, result):
+        if key != STARTUP_SYNC_KEY or getattr(self, "_closing", False):
+            return
+        if not result.ok:
+            logger.info("启动时未同步远端域名表：%s", result.error or result.summary)
+            return
+        self._startup_domains_synced = True
+        self._source_health(SourceService().list_sources())
+
+    def _show_page(self, widget):
+        if widget is self.stack.currentWidget():
+            return
+        self.stack.setCurrentWidget(widget)
+        fade_in(widget)
+
+    def navigate(self, key):
+        if key not in self._pages:
+            if key == "queue":
+                from ui.views.download_view import DownloadView
+                page = DownloadView(self.queue, self.stop_all_tasks, self.open_detail, self._resume_book,
+                                    self._retry_book_job)
+            elif key == "sources":
+                from ui.views.source_view import SourceView
+                page = SourceView()
+                page.health_changed.connect(self._source_health)
+                self._source_health(page.statuses)
+            else:
+                from ui.views.settings_view import SettingsView
+                page = SettingsView(self.request_refresh)
+            self._pages[key] = page
+            self.stack.addWidget(page)
+        self._nav[key].setChecked(True)
+        self._show_page(self._pages[key])
+        if key == "library":
+            self.refresh_grid()
+            self.library.refresh_recent()
+        elif key == "queue":
+            self._pages[key].refresh()
+        elif key == "sources":
+            self._pages[key].refresh()
+
+    def _resume_book(self, manga_id, chapter_id=0):
+        self.open_detail(manga_id)
+        if self._detail is not None and self._detail.manga_id == manga_id:
+            self._detail.resume_reading(chapter_id)
+
+    def _retry_book_job(self, item):
+        if len(item.manga_ids) != 1 or not item.chapter_ids:
+            return
+        manga_id = item.manga_ids[0]
+        self.open_detail(manga_id)
+        if self._detail is not None and self._detail.manga_id == manga_id:
+            kind = TaskKind.DOWNLOAD if item.kind == JobKind.DOWNLOAD else TaskKind.TRANSLATE
+            self._detail.retry_chapters(kind, item.chapter_ids)
 
     def run_server_check(self):
         # 移除服务器检测逻辑
@@ -150,10 +275,15 @@ class MainWindow(QMainWindow):
         self.reflow_grid()
         super().resizeEvent(event)
 
+    def eventFilter(self, obj, event):
+        if hasattr(self, "scroll") and obj is self.scroll.viewport() and event.type() == QEvent.Resize:
+            QTimer.singleShot(0, self, self.reflow_grid)
+        return super().eventFilter(obj, event)
+
     def showEvent(self, event):
         super().showEvent(event)
         # 确保窗口显示后立即重新排布，适配初始大小
-        QTimer.singleShot(0, self.reflow_grid)
+        QTimer.singleShot(0, self, self.reflow_grid)
 
     def request_refresh(self):
         if not hasattr(self, '_refresh_timer'):
@@ -165,7 +295,7 @@ class MainWindow(QMainWindow):
 
     def _dbg(self, msg: str) -> None:
         if self._debug_ui:
-            print(msg, flush=True)
+            logger.info("%s", msg)
 
     def _on_card_drag_started(self, mid):
         self.is_user_dragging = True
@@ -221,7 +351,9 @@ class MainWindow(QMainWindow):
 
     def stop_all_tasks(self):
         """在界面线程请求取消，由工作线程的 finished 信号释放锁。"""
-        if self._core_task_name == "检查更新":
+        if self._core_task_name == "书库体检":
+            self._scan_worker.cancel()
+        elif self._core_task_name == "检查更新":
             if is_alive(getattr(self, "update_worker", None)):
                 self.update_worker.cancel()
                 self.lbl_dl_status.setText("更新情况: 正在停止…")
@@ -253,14 +385,16 @@ class MainWindow(QMainWindow):
         self._dbg(f"[UI][{time.strftime('%H:%M:%S')}] contextMenu mid={mid} pos={pos.x()},{pos.y()}")
         menu = QMenu(self)
         
-        menu.addAction(QIcon(), "⏪ 置顶", lambda: self.move_manga(mid, 'first'))
-        menu.addAction(QIcon(), "⬅️ 前移", lambda: self.move_manga(mid, 'prev'))
-        menu.addAction(QIcon(), "➡️ 后移", lambda: self.move_manga(mid, 'next'))
-        menu.addAction(QIcon(), "⏩ 置底", lambda: self.move_manga(mid, 'last'))
+        menu.addAction("置顶", lambda: self.move_manga(mid, 'first'))
+        menu.addAction("前移", lambda: self.move_manga(mid, 'prev'))
+        menu.addAction("后移", lambda: self.move_manga(mid, 'next'))
+        menu.addAction("置底", lambda: self.move_manga(mid, 'last'))
         
         menu.exec(QCursor.pos())
 
     def on_drag_move_preview(self, source_id, pos):
+        if not self.library.allow_reorder or self.library_search.text().strip():
+            return
         if not hasattr(self, 'current_cards') or not self.current_cards:
             return
             
@@ -302,6 +436,8 @@ class MainWindow(QMainWindow):
         self.reflow_grid()
 
     def on_drag_reorder(self, source_id, pos):
+        if not self.library.allow_reorder or self.library_search.text().strip():
+            return
         self._dbg(f"[UI][{time.strftime('%H:%M:%S')}] dragDrop source_id={source_id} pos={pos.x()},{pos.y()}")
         # 1. 获取当前列表
         mangas = [list(m) for m in db.get_all_manga()]
@@ -346,7 +482,7 @@ class MainWindow(QMainWindow):
         # 4. 移动元素
         item = mangas.pop(source_idx)
         mangas.insert(target_index, item)
-        print(f"[UI][{time.strftime('%H:%M:%S')}] reorder source_idx={source_idx} target_index={target_index} col_count={col_count}", flush=True)
+        self._dbg(f"reorder source_idx={source_idx} target_index={target_index} col_count={col_count}")
         
         # 5. 更新数据库排序
         db.update_manga_order_bulk([m[0] for m in mangas])
@@ -392,6 +528,22 @@ class MainWindow(QMainWindow):
             return
 
         mangas = db.get_all_manga()
+        summaries = db.repos.chapters.summarize_all_manga()
+        empty_summary = MangaChapterSummary()
+        query = self.library_search.text().strip().casefold()
+        if query:
+            mangas = [row for row in mangas if any(query in str(value or "").casefold()
+                      for value in (row.title_zh, row.title_jp, row.title_romaji))]
+        selected_filter = self.library.filters.checkedId()
+        if selected_filter == 1:
+            mangas = [row for row in mangas if row.following]
+        elif selected_filter == 2:
+            mangas = [row for row in mangas if summaries.get(row.id, empty_summary).unread_count]
+        sort = self.library.sort.currentIndex()
+        if sort == 1:
+            mangas.sort(key=lambda row: (row.last_updated_at, row.id), reverse=True)
+        elif sort == 2:
+            mangas.sort(key=lambda row: row.display_title.casefold())
         ids = [m[0] for m in mangas]
         self._dbg(f"[UI][{time.strftime('%H:%M:%S')}] refresh_grid manga_ids={ids}")
 
@@ -405,15 +557,14 @@ class MainWindow(QMainWindow):
         cards_by_id = {}
         for card in getattr(self, 'current_cards', []) or []:
             cards_by_id[getattr(card, 'manga_id', None)] = card
-        reuse_cards = (getattr(self, '_grid_manga_ids', None) == ids
-                       and len(cards_by_id) == len(ids)
+        reuse_cards = (len(cards_by_id) == len(ids)
                        and all(m_id in cards_by_id for m_id in ids))
         
         if reuse_cards:
             ordered_cards = []
             for m_data in mangas:
                 card = cards_by_id[m_data[0]]
-                state = self._compute_card_state(m_data)
+                state = self._compute_card_state(m_data, summaries.get(m_data.id, empty_summary))
                 self._apply_card_state(card, state)
                 if not state['cover']:
                     self._collect_missing_cover(m_data, missing_cover_tasks)
@@ -434,13 +585,13 @@ class MainWindow(QMainWindow):
         # 重置卡片列表
         self.current_cards = []
         
-        for idx, m_data in enumerate(mangas):
+        for m_data in mangas:
             m_id = m_data[0]
-            state = self._compute_card_state(m_data)
+            state = self._compute_card_state(m_data, summaries.get(m_id, empty_summary))
             if not state['cover']:
                 self._collect_missing_cover(m_data, missing_cover_tasks)
 
-            card = DraggableCard(m_id)
+            card = DraggableCard(m_id, self.container)
             # 连接拖拽信号，管理刷新锁
             card.dragStarted.connect(lambda mid=m_id: self._on_card_drag_started(mid))
             card.dragFinished.connect(lambda mid=m_id: self._on_card_drag_finished(mid))
@@ -452,65 +603,40 @@ class MainWindow(QMainWindow):
             # 使用默认参数捕获循环变量
             card.customContextMenuRequested.connect(lambda pos, mid=m_id: self.show_context_menu(pos, mid))
 
-            card.setStyleSheet(card_style(_THEME, state['border']))
+            card.setStyleSheet(card_style(_THEME, _PALETTE.border_done))
             
             v_layout = QVBoxLayout(card)
-            v_layout.setContentsMargins(5, 5, 5, 5) # 减小边距以容纳更多内容
-            v_layout.setSpacing(4)
+            v_layout.setContentsMargins(0, 0, 0, 0)
+            v_layout.setSpacing(3)
+            v_layout.setAlignment(Qt.AlignTop)
             
-            lbl_img = QLabel()
+            cover_slot = QWidget()
+            cover_slot.setFixedSize(_METRICS.card_w, target_height + 2 * _METRICS.cover_padding)
+            lbl_img = QLabel(cover_slot)
             lbl_img.setAlignment(Qt.AlignCenter)
             lbl_img.setFixedSize(target_width, target_height)
+            lbl_img.move(_METRICS.cover_padding, 10)
+            add_shadow(lbl_img, 14, 4, 26)
             
-            card._cover_label = lbl_img          # 供后台补封面时单独更新这一张卡片
             card._cover_size = (target_width, target_height)
             self._apply_card_cover(lbl_img, state['cover'], target_width, target_height)
-            
-            # --- 标题栏容器 ---
-            title_container = QWidget()
-            title_layout = QHBoxLayout(title_container)
-            title_layout.setContentsMargins(0, 0, 0, 0)
-            title_layout.setSpacing(2)
-            
-            # 左侧：进度显示
-            lbl_progress = QLabel(state['progress'])
-            lbl_progress.setStyleSheet("color: #666; font-size: 10px; font-weight: bold;")
-            lbl_progress.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            
-            # 中间：标题
-            lbl_title = QLabel()
-            metrics = lbl_title.fontMetrics()
-            # 动态计算标题可用宽度：总宽(130) - 进度宽(约30) - 指示灯宽(10) - 间距
-            available_width = _METRICS.cover_w - _METRICS.title_reserved 
-            lbl_title.setText(metrics.elidedText(state['title'], Qt.ElideRight, available_width))
-            lbl_title.setWordWrap(False)
-            lbl_title.setAlignment(Qt.AlignCenter)
-            lbl_title.setStyleSheet("font-weight: bold; color: #333;")
-            
-            # 右侧：状态指示灯
-            lbl_status = QLabel()
-            lbl_status.setFixedSize(_METRICS.dot, _METRICS.dot)
-            lbl_status.setStyleSheet(f"background-color: {state['status_color']}; border-radius: 4px;")
-            lbl_status.setToolTip(state['status_tooltip'])
-            
-            title_layout.addWidget(lbl_progress)
-            title_layout.addWidget(lbl_title, 1) # 1 = stretch factor, let title take remaining space
-            title_layout.addWidget(lbl_status)
-            
-            v_layout.addWidget(lbl_img)
-            v_layout.addWidget(title_container)
+            badge = QLabel(cover_slot, objectName="unread", alignment=Qt.AlignCenter)
+            add_shadow(badge, 6, 2, 36)
+            card.set_cover_art(lbl_img, badge)
+
+            v_layout.addWidget(cover_slot)
+            card._title_label = QLabel(objectName="coverTitle", textFormat=Qt.PlainText)
+            card._progress_label = QLabel(objectName="coverMetadata", textFormat=Qt.PlainText)
+            for label in (card._title_label, card._progress_label):
+                label.setFixedWidth(target_width)
+                v_layout.addWidget(label, 0, Qt.AlignHCenter)
+            self._apply_card_state(card, state, initialize=True)
 
             for w in card.findChildren(QWidget):
                 if w is not card:
                     w.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             
             card.clicked.connect(lambda checked, mid=m_id: self.open_detail(mid))
-            
-            # 记下这些控件，后续增量刷新直接改它们
-            card._progress_label = lbl_progress
-            card._title_label = lbl_title
-            card._status_label = lbl_status
-            card._state = state
             
             # 将卡片加入列表，而不是直接计算坐标加入布局
             self.current_cards.append(card)
@@ -524,105 +650,79 @@ class MainWindow(QMainWindow):
 
     # ---------------- 卡片状态 ----------------
 
-    def _compute_card_state(self, m_data):
-        """算出一张卡片要显示的内容（标题、进度、边框色、状态灯、封面路径）。"""
-        m_id = m_data[0]
-        zh, jp, romaji = m_data[1], m_data[2], m_data[3]
-        title = zh if zh else (jp if jp else romaji)
-        
-        # 封面顺序：数据库记录 → 漫画目录里的封面文件（找不到时留给后台去源站下载）
-        cover = resolve_cover_path(m_id)
-        
-        chapters = db.get_chapters(m_id)
-        total_chapters = len(chapters)
-        
-        latest_num_display = "-"
-        read_num_display = "-"
-        is_caught_up = False
-        
-        if total_chapters > 0:
-            latest_chap = chapters[0]
-            latest_num = latest_chap[9]
-            # 寻找已读的最新章节 (chapters 按 num 降序排列，找到第一个已读即为最大序号)
-            read_chap = next((c for c in chapters if c[8] == 2), None)
-            read_num = read_chap[9] if read_chap else 0
-            
-            def fmt(n): return str(int(n)) if float(n).is_integer() else str(n)
-            
-            latest_num_display = fmt(latest_num)
-            read_num_display = fmt(read_num) if read_chap else "-"
-            
-            if read_chap and abs(read_num - latest_num) < 0.001:
-                is_caught_up = True
-        
-        # 状态指示灯颜色
-        status_indicator_color = _PALETTE.dot_unread # 默认蓝色（未读完）
-        status_indicator_tooltip = f"已读: {read_num_display} / 最新: {latest_num_display}"
-        
-        if is_caught_up:
-            status_indicator_color = _PALETTE.dot_done # 绿色（已追上最新）
-            status_indicator_tooltip = "已读完最新章节"
-        elif total_chapters == 0:
-            status_indicator_color = _PALETTE.dot_none # 灰色（无章节）
-            status_indicator_tooltip = "暂无章节"
+    def _compute_card_state(self, m_data, summary):
+        """算出一张卡片要显示的内容。"""
+        latest, latest_read = summary.latest_number, summary.latest_read_number
 
-        # 边框颜色：最新章节没下载/没翻译=黄，没读完=蓝，读完=无色
-        border_color = _PALETTE.border_done
-        if chapters:
-            latest = chapters[0]
-            is_dl, is_trans, read_status = latest[4], latest[7], latest[8]
-            if is_dl == 0 or is_trans == 0:
-                border_color = _PALETTE.border_pending
-            elif read_status != 2:
-                border_color = _PALETTE.border_reading
-            else:
-                border_color = _PALETTE.border_done
-        
+        def display(number):
+            if number is None:
+                return "—"
+            return str(int(number)) if float(number).is_integer() else str(number)
+
+        latest_text = f"第 {display(latest)} 话" if latest is not None else "暂无章节"
+        if getattr(summary, "latest_label", ""):
+            latest_text = summary.latest_label.partition(" · ")[2] or summary.latest_label
+        if latest is None:
+            status_tooltip = latest_text
+        elif latest_read is not None and abs(latest_read - latest) < 0.001:
+            status_tooltip = "已读完最新章节"
+        else:
+            status_tooltip = ("最新发布 · " + latest_text if getattr(summary, "latest_label", "")
+                              else f"已读: {display(latest_read)} / 最新: {display(latest)}")
         return {
-            'title': title or "",
-            'progress': f"{read_num_display}/{latest_num_display}",
-            'border': border_color,
-            'status_color': status_indicator_color,
-            'status_tooltip': status_indicator_tooltip,
-            'cover': cover,
+            'title': m_data.display_title,
+            'progress': f"{latest_text} · {self._relative_updated(m_data.last_updated_at)}",
+            'status_tooltip': status_tooltip,
+            'cover': resolve_cover_path(m_data.id, detail=m_data),
+            'unread': summary.unread_count,
         }
 
-    def _card_style(self, border_color):
-        """兼容旧调用：样式统一由 ui.theme 提供。"""
-        return card_style(_THEME, border_color)
+    @staticmethod
+    def _relative_updated(stamp):
+        from datetime import datetime, timezone
+        if not stamp:
+            return "尚无更新记录"
+        try:
+            seconds = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(stamp)).total_seconds()))
+        except (TypeError, ValueError):
+            return "尚无更新记录"
+        if seconds < 60:
+            return "刚刚更新"
+        if seconds < 3600:
+            return f"{seconds // 60} 分钟前更新"
+        if seconds < 86400:
+            return f"{seconds // 3600} 小时前更新"
+        return f"{seconds // 86400} 天前更新"
 
-    def _apply_card_state(self, card, state):
+    @staticmethod
+    def _refresh_unread_badge(card, count):
+        badge = card._unread
+        badge.setText(f"+{count}")
+        badge.ensurePolished()
+        badge.setFixedSize(badge.fontMetrics().horizontalAdvance(badge.text()) + 12, 18)
+        card.place_unread_badge()
+        badge.setVisible(count > 0)
+
+    def _apply_card_state(self, card, state, *, initialize=False):
         """增量刷新：只改变化的部分，不重建控件、不重解码封面。"""
         old = getattr(card, '_state', None) or {}
-        try:
-            if old.get('border') != state['border']:
-                card.setStyleSheet(card_style(_THEME, state['border']))
-            if old.get('progress') != state['progress']:
-                card._progress_label.setText(state['progress'])
-            if old.get('title') != state['title']:
-                metrics = card._title_label.fontMetrics()
-                card._title_label.setText(metrics.elidedText(state['title'], Qt.ElideRight,
-                                                              _METRICS.cover_w - _METRICS.title_reserved))
-            if old.get('status_color') != state['status_color']:
-                card._status_label.setStyleSheet(
-                    f"background-color: {state['status_color']}; border-radius: 4px;")
-            if old.get('status_tooltip') != state['status_tooltip']:
-                card._status_label.setToolTip(state['status_tooltip'])
-            if old.get('cover') != state['cover']:
-                width, height = getattr(card, '_cover_size', (_METRICS.cover_w, _METRICS.cover_h))
-                self._apply_card_cover(card._cover_label, state['cover'], width, height)
-        except Exception:
-            # 卡片控件缺失（例如刚被销毁）时忽略，下一轮全量刷新会修正
-            pass
+        for key, label in (('title', card._title_label), ('progress', card._progress_label)):
+            if old.get(key) != state[key]:
+                label.ensurePolished()
+                label.setText(label.fontMetrics().elidedText(state[key], Qt.ElideRight, label.width()))
+        if old.get('status_tooltip') != state['status_tooltip'] or old.get('title') != state['title']:
+            card.setToolTip(f"{state['title']}\n{state['status_tooltip']}")
+        if not initialize and old.get('cover') != state['cover']:
+            self._apply_card_cover(card._cover_label, state['cover'], *card._cover_size)
+        if old.get('unread') != state['unread']:
+            self._refresh_unread_badge(card, state['unread'])
         card._state = state
 
     def _collect_missing_cover(self, m_data, missing_cover_tasks):
-        m_id = m_data[0]
-        detail = db.get_manga_detail(m_id)
-        source = guess_source_from_url(detail['source_url'] if detail is not None else "")
-        folder_path = manga_folder_path(detail) if detail is not None else ""
+        source = guess_source_from_url(m_data.source_url)
+        folder_path = manga_folder_path(m_data) if source else ""
         if source and folder_path:
-            missing_cover_tasks.append((m_id, folder_path, source, detail['source_url']))
+            missing_cover_tasks.append((m_data.id, folder_path, source, m_data.source_url))
 
     # ---------------- 封面处理 ----------------
 
@@ -649,16 +749,7 @@ class MainWindow(QMainWindow):
         if key is not None and key in cache:
             return cache[key]
         
-        pixmap = None
-        if cover_path and os.path.exists(cover_path):
-            loaded = QPixmap(cover_path)
-            if not loaded.isNull():
-                pixmap = loaded.scaled(width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        if pixmap is None:
-            temp = os.path.join(os.getcwd(), "temp.png")
-            if not os.path.exists(temp):
-                generate_white_cover(temp)
-            pixmap = QPixmap(temp).scaled(width, height, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        pixmap = rounded_cover(QPixmap(cover_path) if key is not None else QPixmap(), width, height)
         
         if key is not None:
             if len(cache) > 300:      # 简单限容，避免长期运行无限增长
@@ -756,12 +847,56 @@ class MainWindow(QMainWindow):
 
         self.lbl_dl_status.setText("更新情况: " + "\n".join(lines))
 
-    def run_check_update(self):
+    def _review_releases(self):
+        from ui.release_review import review
+        review(self, db)
+
+    def _scan_library(self):
+        from core.tasks import JobSpec, JobThread, JobResult
+        from core.sources.integrity import scan_library
+        if not self._acquire_core_task("书库体检"):
+            return
+
+        def scan(ctx):
+            rows = scan_library(db, ctx.cancel_check)
+            return JobResult(summary=f"发现 {len(rows)} 项需要核对。未修改文件。",
+                             details={"issues": rows})
+
+        job = JobThread(JobSpec("library:scan", label="书库体检"), scan)
+        if not task_center.register(job):
+            self._release_core_task()
+            return
+        self._scan_worker = job
+        self.lbl_dl_status.setText("书库体检中，正在逐页验证…")
+        self.btn_stop.setEnabled(True)
+        job.job_finished.connect(self._scan_finished)
+        job.start()
+
+    def _scan_finished(self, key, result):
+        self._release_core_task()
+        self.btn_stop.setEnabled(False)
+        self.lbl_dl_status.setText(result.summary)
+        if not getattr(self, "_closing", False):
+            box = QMessageBox(self)
+            box.setWindowTitle("书库体检")
+            box.setText(result.summary)
+            if result.details.get("issues"):
+                box.setDetailedText("\n".join(result.details["issues"]))
+            box.exec()
+
+    def run_check_update(self, checked=False, *, review=False):
         if not self._acquire_core_task("检查更新"):
             return
         self.btn_check_update.setEnabled(False)
         self.btn_stop.setEnabled(True) 
+        self._review_after_update = review
         self.update_worker = BatchUpdateWorker()
+        if not getattr(self.update_worker, "registered", True):
+            self._release_core_task()
+            self.btn_stop.setEnabled(False)
+            self.btn_check_update.setEnabled(True)
+            self.lbl_dl_status.setText("已有更新任务")
+            return
         self._check_update_last_done = ""
         self._check_update_current = ""
         self.lbl_dl_status.setWordWrap(True)
@@ -784,7 +919,16 @@ class MainWindow(QMainWindow):
         self.refresh_grid()
         self._release_core_task()
 
-    def run_catch_up(self):
+        if (getattr(self, "_review_after_update", False)
+                and not self.update_worker.is_cancelled and not getattr(self, "_closing", False)):
+            self._review_releases()
+
+    def run_catch_up(self, plan=None, translate=True):
+        if getattr(self, "_core_task_name", None):
+            QMessageBox.information(self, "提示", "请等待当前任务结束")
+            return
+        self._plan_ids = plan
+        self._plan_translate = translate
         mangas = db.get_all_manga()
         dl_tasks = []
         contexts = []
@@ -811,6 +955,13 @@ class MainWindow(QMainWindow):
             # "要下哪些 / 要翻哪些"统一走 app.services.tasks（旧的五套口径已删）
             context = TaskContext(base_dir=full_path, manga_title=manga_title,
                                   manga_id=m_id, glossary=glossary)
+            if plan is not None:
+                selected = [cap for cap in chapters if cap.id in plan]
+                if selected:
+                    contexts.append(context)
+                    dl_tasks.extend(build_tasks(selected, TaskKind.DOWNLOAD, Scope.PENDING,
+                                                context=context))
+                continue
             contexts.append(context)
             # 追更水位线：从上往下第一个已下载的章节就是"追到哪儿了"，
             # 只下载它之后的章节；更早的（含中间缺口）一律不碰。
@@ -883,9 +1034,14 @@ class MainWindow(QMainWindow):
 
     def _collect_catchup_translations(self, contexts):
         tasks = []
+        plan = getattr(self, "_plan_ids", None)
+        if not getattr(self, "_plan_translate", True):
+            return []
         for context in contexts:
-            tasks.extend(build_tasks(db.get_chapter_models(context.manga_id), TaskKind.TRANSLATE,
-                                     Scope.CATCHUP, context=context))
+            chapters = [c for c in db.get_chapter_models(context.manga_id)
+                        if c.source != "naverko" and (plan is None or c.id in plan)]
+            tasks.extend(build_tasks(chapters, TaskKind.TRANSLATE,
+                                     Scope.CATCHUP if plan is None else Scope.PENDING, context=context))
         return to_translate_payloads(tasks)
 
     def _enqueue_catchup_translations(self, contexts):
@@ -992,12 +1148,13 @@ class MainWindow(QMainWindow):
         if card is None:
             self.request_refresh()
             return
-        row = next((m for m in db.get_all_manga() if m[0] == manga_id), None)
+        row = db.get_manga_detail(manga_id)
         if row is None:
             self.request_refresh()
             return
         try:
-            self._apply_card_state(card, self._compute_card_state(row))
+            summary = db.repos.chapters.summarize_manga(manga_id)
+            self._apply_card_state(card, self._compute_card_state(row, summary))
         except Exception:      # noqa: BLE001
             self.request_refresh()
 
@@ -1038,17 +1195,24 @@ class MainWindow(QMainWindow):
                 self.start_cover_download(dlg.new_manga_id, dlg.selected_url, dlg.selected_source, dlg.new_folder)
 
     def open_settings(self):
-        SettingsDialog(self).exec()
+        self.navigate("settings")
 
     def open_detail(self, manga_id):
-        if not hasattr(self, 'active_dlgs'):
-            self.active_dlgs =[]
-        dlg = DetailDialog(manga_id, self)
-        self.active_dlgs.append(dlg) # 防止被Python垃圾回收
-        dlg.setAttribute(Qt.WA_DeleteOnClose)
-        dlg.finished.connect(lambda: self.active_dlgs.remove(dlg) if dlg in self.active_dlgs else None)
-        dlg.finished.connect(self.request_refresh)
-        dlg.show()  # 替代原先的 dlg.exec()
+        if self._detail is None or self._detail.manga_id != manga_id:
+            if db.get_manga_detail(manga_id) is None:
+                return
+            from ui.views.detail_view import DetailView
+            page = DetailView(manga_id, self.queue, self.library.refresh_recent)
+            page.back.connect(lambda: self.navigate("library"))
+            page.finished.connect(lambda: self.navigate("library"))
+            self.stack.addWidget(page)
+            old = self._detail
+            self._detail = page
+            if old is not None:
+                self.stack.removeWidget(old)
+                old.dispose_when_idle()
+        self._nav["library"].setChecked(True)
+        self._show_page(self._detail)
 
     def start_cover_download(self, manga_id, url, source, folder_name):
         """新建漫画后补封面：交给封面服务（它自己从库里取目录与来源）。"""
@@ -1061,8 +1225,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if not getattr(self, "_closing", False):
             self._closing = True
+            self._startup_source_timer.stop()
             self.setEnabled(False)
             self.stop_all_tasks()
+            if self._detail is not None and getattr(self._detail, "reader", None) is not None:
+                self._detail.reader.close()
             self._cover_service.shutdown()
             task_center.cancel_all()
         if task_center.running_keys():

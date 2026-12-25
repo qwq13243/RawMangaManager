@@ -7,8 +7,7 @@ import logging
 from ipaddress import ip_address
 from typing import Optional
 from urllib.parse import urlsplit
-from openai import OpenAI
-import httpx
+
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +40,15 @@ def create_openai_client(
     base_url: Optional[str] = None,
     timeout: float = 30.0,
     proxy: Optional[str] = None,
-) -> OpenAI:
+):
     """
     创建 OpenAI 客户端（支持自动绕过本地服务的代理，以及显式指定远程代理）
     """
+    try:
+        from openai import OpenAI
+        import httpx
+    except ImportError as exc:
+        raise RuntimeError("该模型需要安装 openai 和 httpx，请安装 requirements.txt") from exc
     # B站 Index-Translate 公网接口需要官方客户端 UA，避免 OpenAI SDK 默认 UA 被返回 412
     extra_headers = {}
     if base_url and "index-translate.bilibili.com" in str(base_url).lower():

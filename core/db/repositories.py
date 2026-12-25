@@ -6,16 +6,52 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Sequence
 
 from .connection import Database
 from .models import (CHAPTER_COLUMNS, CHAPTER_SELECT, MANGA_COLUMNS, MANGA_SELECT,
-                     Chapter, ChapterView, chapter_from_row, manga_detail_view,
+                     Chapter, ChapterView, MangaChapterSummary, RecentReading, chapter_from_row, manga_detail_view,
                      manga_list_view)
 from .parsing import parse_chapter_label
 
 _UNSET = object()
+_CHAPTER_SUMMARY = """
+    SELECT manga_id, MAX(COALESCE(chapter_num, 0)) AS latest_number,
+           MAX(CASE WHEN read_status = 2 THEN COALESCE(chapter_num, 0) END) AS latest_read_number,
+           SUM(CASE WHEN COALESCE(read_status, 0) <> 2 AND
+                     (CASE WHEN COALESCE(page_total, 0) > 0
+                           THEN COALESCE(page_downloaded, 0) >= page_total
+                             OR COALESCE(page_translated, 0) >= page_total
+                           ELSE COALESCE(is_downloaded, 0) <> 0 OR COALESCE(is_translated, 0) <> 0
+                      END)
+                    THEN 1 ELSE 0 END) AS unread_count,
+           CASE WHEN MAX(source_site IN ('naverko','thirteendl','mangazip')) THEN
+             (SELECT v.title_original FROM chapters v WHERE v.manga_id=chapters.manga_id
+              ORDER BY v.chapter_num DESC, v.id DESC LIMIT 1)
+           ELSE '' END AS latest_label
+    FROM chapters
+"""
+
+
+def _timestamp(value=None):
+    if value is None:
+        timestamp = datetime.now(timezone.utc)
+    else:
+        try:
+            timestamp = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+    return timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc).astimezone(timezone.utc).isoformat()
+
+
+def _touch_manga(cursor, manga_id, stamp):
+    cursor.execute("UPDATE manga SET last_updated_at=? WHERE id=? AND COALESCE(last_updated_at,'') < ?",
+                   (stamp, int(manga_id), stamp))
 
 # 章节列表/详情沿用历史上按位置解包的顺序（含 chapter_num 放在最后，保持 index 9）
 CHAPTER_LEGACY_SELECT = (
@@ -77,10 +113,13 @@ class MangaRepo:
         self.db = db
 
     def list_all(self):
-        rows = self.db.query("SELECT id, title_zh, title_jp, title_romaji, cover_path, "
-                             "is_following, sort_order, glossary FROM manga "
-                             "ORDER BY sort_order ASC, id DESC")
+        rows = self.db.query(f"SELECT {MANGA_SELECT} FROM manga ORDER BY sort_order ASC, id DESC")
         return [manga_list_view(row) for row in rows]
+
+    def unread_ids(self) -> set[int]:
+        rows = self.db.query("SELECT DISTINCT manga_id FROM chapters "
+                             "WHERE COALESCE(read_status,0) <> 2 AND (is_downloaded=1 OR is_translated=1)")
+        return {int(row[0]) for row in rows}
 
     def list_models(self) -> List[sqlite3.Row]:
         rows = self.db.query(f"SELECT {MANGA_SELECT} FROM manga ORDER BY sort_order ASC, id DESC")
@@ -90,13 +129,47 @@ class MangaRepo:
         row = self.db.query_one(f"SELECT {MANGA_SELECT} FROM manga WHERE id=?", (int(manga_id),))
         return manga_detail_view(row)
 
+    def touch_updated(self, manga_id: int, ts=None) -> None:
+        stamp = _timestamp(ts)
+        if not stamp:
+            raise ValueError("更新时间必须为 ISO-8601 格式")
+        with self.db.transaction() as cursor:
+            _touch_manga(cursor, manga_id, stamp)
+
+    def update_reading_progress(self, manga_id: int, chapter_id: int, page_idx: int) -> bool:
+        stamp = _timestamp()
+        with self.db.transaction(immediate=True) as cursor:
+            cursor.execute("UPDATE chapters SET last_read_page=? WHERE id=? AND manga_id=?",
+                           (max(0, int(page_idx)), int(chapter_id), int(manga_id)))
+            if cursor.rowcount != 1:
+                return False
+            cursor.execute("UPDATE manga SET last_read_chapter_id=?, last_read_at=? WHERE id=?",
+                           (int(chapter_id), stamp, int(manga_id)))
+            return cursor.rowcount == 1
+
+    def list_recent_reading(self, limit=2) -> list[RecentReading]:
+        rows = self.db.query("""SELECT m.id, COALESCE(NULLIF(m.title_zh,''), NULLIF(m.title_jp,''), m.title_romaji, '') AS title,
+                   COALESCE(m.cover_path,'') AS cover_path, c.id AS chapter_id,
+                   COALESCE(NULLIF(c.title_original,''), c.chapter_str, '') AS chapter_title,
+                   COALESCE(c.last_read_page,0) AS page_index,
+                   MAX(COALESCE(c.page_total,0), COALESCE(c.page_downloaded,0),
+                       COALESCE(c.page_translated,0)) AS page_total, m.last_read_at
+            FROM manga m JOIN chapters c ON c.id=m.last_read_chapter_id AND c.manga_id=m.id
+            WHERE m.last_read_at <> '' ORDER BY m.last_read_at DESC, m.id DESC LIMIT ?""",
+                             (max(0, min(100, int(limit))),))
+        return [RecentReading(*row) for row in rows]
+
     def id_following(self, manga_id: int) -> Optional[int]:
         row = self.db.query_one("SELECT is_following FROM manga WHERE id=?", (int(manga_id),))
         return None if row is None else int(row["is_following"] or 0)
 
     def add(self, *, title_zh: str, title_jp: str, title_romaji: str,
             cover_path: str, folder_name: str, source_url: str) -> int:
-        with self.db.transaction() as cursor:
+        with self.db.transaction(immediate=True) as cursor:
+            if folder_name and any((row[0] or "").casefold() == folder_name.casefold()
+                                   for row in cursor.execute("SELECT folder_name FROM manga")):
+                import uuid
+                folder_name = folder_name + "-" + uuid.uuid4().hex[:10]
             cursor.execute(
                 "INSERT INTO manga (title_zh, title_jp, title_romaji, cover_path, folder_name, source_url) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -145,6 +218,18 @@ class ChapterRepo:
 
     # ---------- 读 ----------
 
+    @staticmethod
+    def _summary_from_row(row) -> MangaChapterSummary:
+        return MangaChapterSummary(row["latest_number"], row["latest_read_number"], row["unread_count"], row["latest_label"] or "")
+
+    def summarize_all_manga(self) -> dict[int, MangaChapterSummary]:
+        rows = self.db.query(_CHAPTER_SUMMARY + " GROUP BY manga_id")
+        return {row["manga_id"]: self._summary_from_row(row) for row in rows}
+
+    def summarize_manga(self, manga_id: int) -> MangaChapterSummary:
+        row = self.db.query_one(_CHAPTER_SUMMARY + " WHERE manga_id=? GROUP BY manga_id", (manga_id,))
+        return self._summary_from_row(row) if row is not None else MangaChapterSummary()
+
     def list_legacy(self, manga_id: int):
         """兼容旧调用：返回 ChapterView（可解包成旧的 10 元组顺序）。"""
         rows = self.db.query(
@@ -182,6 +267,7 @@ class ChapterRepo:
     def upsert_many(self, manga_id: int, chapters_data, source_name: str,
                     url_normalizer=None) -> SaveReport:
         """批量写入章节列表（单事务）。沿用历史 upsert 语义：不覆盖已下载/已翻译状态。"""
+        from core.sources.registry import mutable_number_links
         report = SaveReport()
         rows = []
         for cap in chapters_data:
@@ -195,39 +281,92 @@ class ChapterRepo:
             if url_normalizer is not None:
                 url = url_normalizer(url)
                 dl_url = url_normalizer(dl_url)
-            rows.append((int(manga_id), number, chapter_str, clean_title, url, dl_url, source_name))
+            raw_published = cap.get("published_at") or cap.get("updated_at")
+            published = _timestamp(raw_published) if raw_published else ""
+            number = float(cap.get("number", number))
+            raw = str(title).strip()
+            if source_name in ("thirteendl", "mangazip", "naverko") or any(
+                    part in raw for part in ("前編", "後編", "前篇", "后篇", "番外", "巻", "序章")):
+                clean_title = raw
+                chapter_str = raw
+            parsed = urlsplit(url)
+            identity = cap.get("release_id") or (parsed.path, parsed.query, parsed.fragment)
+            key = hashlib.sha256(repr((source_name.lower(), identity if url else raw)).encode()).hexdigest()
+            rows.append((int(manga_id), number, chapter_str, clean_title, url, dl_url,
+                         source_name, published, key, raw))
 
         if not rows:
             return report
 
         # 在读取章节前取得 SQLite 写锁，兼容没有唯一约束的旧库和多个程序实例。
         with self.db.transaction(immediate=True) as cursor:
+            stamp = _timestamp()
+            newest = ""
+            keys = {}
             existing = {}
-            columns = ("chapter_num", "title_original", "url", "dl_url", "source_site")
+            columns = ("chapter_num", "title_original", "url", "dl_url", "source_site", "published_at")
             for row in cursor.execute(
-                "SELECT id, chapter_str, chapter_num, title_original, url, dl_url, source_site "
+                "SELECT id, release_key, chapter_str, chapter_num, title_original, url, dl_url, source_site, published_at "
                 "FROM chapters WHERE manga_id=?", (int(manga_id),)
             ):
+                if row["release_key"]:
+                    keys[row["release_key"]] = row["chapter_str"]
                 existing.setdefault(row["chapter_str"], []).append(
                     (row["id"], tuple(row[column] for column in columns)))
-            for mid, number, chapter_str, title, url, dl_url, source in rows:
-                values = (number, title, url, dl_url, source)
+            baseline = bool(existing)
+            batch = {}
+            for item in rows:
+                batch.setdefault(item[2], set()).add(item[8])
+            for mid, number, chapter_str, title, url, dl_url, source, published, key, raw in rows:
+                if key in keys:
+                    chapter_str = keys[key]
+                elif chapter_str in existing:
+                    old = existing[chapter_str]
+                    before = old[0][1]
+                    compatible = (len(old) == 1 and len(batch[chapter_str]) == 1
+                                  and (not before[4] or before[4].lower() == source.lower())
+                                  and (not before[1] or before[1] == title)
+                                  and (before[2] == url or (number > 0 and
+                                       mutable_number_links(source) and
+                                       re.fullmatch(r"Ch[.]\d+(?:[.]\d+)?", chapter_str))
+                                       or not before[4]))
+                    if not compatible:
+                        chapter_str += " · " + key[:10]
+                        title = raw + " [" + key[:10] + "]"
                 previous = existing.get(chapter_str)
+                if previous and len(previous) != 1:
+                    report.errors.append("旧记录冲突 " + chapter_str)
+                    continue
+                if previous and " · " + key[:10] in chapter_str:
+                    title = raw + " [" + key[:10] + "]"
+                values = (number, title, url, dl_url, source,
+                          published or (previous[0][1][-1] if previous else "") or "")
                 if previous is None:
                     cursor.execute(
                         "INSERT INTO chapters (manga_id, chapter_str, chapter_num, title_original, "
-                        "url, dl_url, source_site) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (mid, chapter_str, *values))
+                        "url, dl_url, source_site, published_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (mid, chapter_str, *values, stamp))
                     existing[chapter_str] = [(cursor.lastrowid, values)]
                     report.inserted += 1
+                    newest = max(newest, published or stamp)
                 elif any(old != values for _, old in previous):
                     cursor.executemany(
-                        "UPDATE chapters SET chapter_num=?, title_original=?, url=?, dl_url=?, source_site=? "
-                        "WHERE id=?", [(*values, chapter_id) for chapter_id, old in previous if old != values])
+                        "UPDATE chapters SET chapter_num=?, title_original=?, url=?, dl_url=?, source_site=?, "
+                        "published_at=?, updated_at=? WHERE id=?",
+                        [(*values, stamp, chapter_id) for chapter_id, old in previous if old != values])
                     existing[chapter_str] = [(chapter_id, values) for chapter_id, _ in previous]
                     report.updated += 1
                 else:
                     report.unchanged += 1
+                cid = existing[chapter_str][0][0]
+                if key not in keys or previous is None:
+                    cursor.execute("UPDATE chapters SET release_key=?,raw_title=?,new_release=? WHERE id=?",
+                                   (key, raw, int(baseline and not previous), cid))
+                    keys[key] = chapter_str
+                elif previous and previous[0][1] != values:
+                    cursor.execute("UPDATE chapters SET raw_title=? WHERE id=?", (raw, cid))
+            if newest:
+                _touch_manga(cursor, manga_id, newest)
         return report
 
     def set_media_state(self, chapter_id: int, *, local_path=_UNSET, downloaded=_UNSET,
@@ -266,6 +405,8 @@ class ChapterRepo:
                 params.append(value)
         if not sets:
             return
+        sets.append("updated_at=?")
+        params.append(_timestamp())
         params.append(int(chapter_id))
         self.db.execute(f"UPDATE chapters SET {', '.join(sets)} WHERE id=?", tuple(params))
 
@@ -279,7 +420,8 @@ class ChapterRepo:
         self.set_media_state(chapter_id, translated=1, count_from_disk=True)
 
     def set_read_status(self, chapter_id: int, status: int) -> None:
-        self.db.execute("UPDATE chapters SET read_status=? WHERE id=?", (int(status), int(chapter_id)))
+        self.db.execute("UPDATE chapters SET read_status=?, updated_at=? WHERE id=?",
+                        (int(status), _timestamp(), int(chapter_id)))
 
     def get_last_read_page(self, chapter_id: int) -> int:
         row = self.db.query_one("SELECT last_read_page FROM chapters WHERE id=?", (int(chapter_id),))

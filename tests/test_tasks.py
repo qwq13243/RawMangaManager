@@ -22,6 +22,51 @@ def _drain(ms: int = 300) -> None:
         time.sleep(0.01)
 
 
+def test_queue_tracks_both_stages_and_failure():
+    from app.services.queue_service import QueueService
+
+    center = TaskCenter()
+    queue = QueueService(center)
+
+    def download(ctx):
+        ctx.report(1, 2, "partial download")
+        return JobResult(ok=True, summary="downloaded")
+
+    spec = JobSpec(key="download", kind=JobKind.DOWNLOAD, payload={"count": 2, "manga_ids": (3,)})
+    job = center.submit(spec, download)
+    assert queue.snapshot(3)[0].state == "waiting"
+    assert job.wait(3000)
+    _drain()
+    assert queue.snapshot(3)[0].state == "completed"
+    assert queue.snapshot(3)[0].current == 2
+    repeat = center.submit(JobSpec(key="translate", kind=JobKind.TRANSLATE, payload={"manga_ids": (3,)}),
+                           lambda ctx: JobResult.failed("missing pages"))
+    assert repeat.wait(3000)
+    _drain()
+    assert [item.state for item in queue.snapshot(3)] == ["failed", "completed"]
+    assert queue.snapshot(4) == ()
+
+
+def test_queue_measures_recent_download_bytes_and_clears_rate_on_exit():
+    from unittest.mock import patch
+    from app.services.queue_service import QueueService
+
+    center = TaskCenter()
+    queue = QueueService(center)
+    job = JobThread(JobSpec(key="download", kind=JobKind.DOWNLOAD))
+    assert center.register(job)
+    with patch("app.services.queue_service.monotonic", return_value=10.0) as clock:
+        job.job_download_bytes.emit(job.spec.key, 3072)
+        assert queue.snapshot()[0].download_bps == 1024
+        clock.return_value = 13.1
+        assert queue.snapshot()[0].download_bps == 0
+        job.job_download_bytes.emit(job.spec.key, 6144)
+        assert queue.snapshot()[0].download_bps == 2048
+        job.job_finished.emit(job.spec.key, JobResult())
+        assert queue.snapshot()[0].download_bps == 0
+        assert queue.snapshot()[0].state == "completed"
+
+
 def test_submit_and_result():
     center = TaskCenter()
 

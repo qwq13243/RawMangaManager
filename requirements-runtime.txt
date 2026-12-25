@@ -1,0 +1,8 @@
+PySide6
+requests>=2.32.4
+truststore>=0.10
+urllib3
+beautifulsoup4
+gdown>=6.0.0
+Pillow
+rarfile>=4.2

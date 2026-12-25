@@ -4,21 +4,9 @@ setlocal
 
 pushd "%~dp0"
 
-python -m pip install -U pyinstaller
-
-rem 
-pyinstaller ^
-  --noconsole ^
-  --onedir ^
-  --name manga_manager ^
-  --icon "kotori.ico" ^
-  --add-data "models;models" ^
-  --collect-all manga_ocr ^
-  --collect-all transformers ^
-  --collect-all fugashi ^
-  --collect-all unidic_lite ^
-  main.py
+python -m PyInstaller --noconfirm manga_manager.spec
+set result=%ERRORLEVEL%
 
 popd
 
-endlocal
+endlocal & exit /b %result%

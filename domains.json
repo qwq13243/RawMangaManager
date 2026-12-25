@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-11T10:01:18Z",
+  "updated_by": "codex-patrol",
+  "sources": {
+    "klmanga": {
+      "active_domain": "klmanga.archi",
+      "seeds": ["klmanga.archi", "klmanga.show", "klmanga.si", "klmanga.toys", "klmanga.work", "klmanga.cam", "klmanga.pics", "klmanga.talk", "klmanga.bio", "klmanga.buzz", "klmanga.you", "klmanga.blue", "klmanga.voto", "klmanga.mom"],
+      "host_pattern": "klmanga\\.[a-z0-9-]+",
+      "signature": "zing-92-klmanga",
+      "last_verified_at": "2026-12-11T10:01:18Z"
+    },
+    "nicomanga": {
+      "active_domain": "nicomanga.com",
+      "seeds": ["nicomanga.com", "nicomanga.net"],
+      "host_pattern": "nicomanga\\.[a-z0-9-]+",
+      "signature": "nicomanga",
+      "last_verified_at": "2026-12-11T10:01:18Z"
+    }
+  }
+}

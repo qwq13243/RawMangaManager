@@ -20,6 +20,7 @@ CHAPTER_COLUMNS = (
     "id", "manga_id", "chapter_num", "chapter_str", "title_original",
     "url", "dl_url", "source_site", "is_downloaded", "local_path",
     "is_translated", "read_status", "page_total", "page_downloaded", "page_translated",
+    "last_read_page", "published_at", "updated_at",
 )
 CHAPTER_SELECT = ", ".join(CHAPTER_COLUMNS)
 
@@ -34,7 +35,8 @@ MANGA_COLUMNS = (
     "id", "title_zh", "title_jp", "title_romaji", "cover_path",
     "folder_name", "source_url", "created_at", "is_following", "sort_order", "glossary",
 )
-MANGA_SELECT = ", ".join(MANGA_COLUMNS)
+MANGA_TIMESTAMPS = ("last_updated_at", "last_read_chapter_id", "last_read_at")
+MANGA_SELECT = ", ".join((*MANGA_COLUMNS, *MANGA_TIMESTAMPS))
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,9 @@ class Chapter:
     page_total: int
     page_downloaded: int
     page_translated: int
+    last_read_page: int = 0
+    published_at: str = ""
+    updated_at: str = ""
 
     # ---- 派生状态（页数已知时以页数为准，否则回落到历史布尔列）----
     @property
@@ -125,6 +130,9 @@ def chapter_from_row(row) -> Chapter:
         page_total=int(field("page_total", 0)),
         page_downloaded=int(field("page_downloaded", 0)),
         page_translated=int(field("page_translated", 0)),
+        last_read_page=int(field("last_read_page", 0)),
+        published_at=str(field("published_at", "")),
+        updated_at=str(field("updated_at", "")),
     )
 
 
@@ -212,6 +220,9 @@ class Manga:
     is_following: int = 1
     sort_order: int = 0
     glossary: str = ""
+    last_updated_at: str = ""
+    last_read_chapter_id: int = 0
+    last_read_at: str = ""
 
     @property
     def display_title(self) -> str:
@@ -255,7 +266,30 @@ def manga_from_row(row) -> Manga:
         is_following=int(field("is_following", 1) or 0),
         sort_order=int(field("sort_order", 0) or 0),
         glossary=str(field("glossary", "")),
+        last_updated_at=str(field("last_updated_at", "")),
+        last_read_chapter_id=int(field("last_read_chapter_id", 0)),
+        last_read_at=str(field("last_read_at", "")),
     )
+
+
+@dataclass(frozen=True)
+class MangaChapterSummary:
+    latest_number: float | None = None
+    latest_read_number: float | None = None
+    unread_count: int = 0
+    latest_label: str = ""
+
+
+@dataclass(frozen=True)
+class RecentReading:
+    manga_id: int
+    title: str
+    cover_path: str
+    chapter_id: int
+    chapter_title: str
+    page_index: int
+    page_total: int
+    last_read_at: str
 
 
 class MangaView:

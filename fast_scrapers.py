@@ -14,11 +14,14 @@ from PIL import Image
 
 from core.sources.context import FetchContext, chapter_completion
 from core.sources.domain import DomainResolver, host_of, normalize_domain
+from core.sources.domain_sync import bundled_manifest, source_http_policy
 from core.sources.download import (DownloadPlan, DownloadPolicy, ImageSequenceBackend,
                                    build_image_targets, run_download_plan)
 from core.sources.fetch import HttpPolicy, build_session, describe_error
 from core.sources.fetch import request as _http_request
 from core.sources.result import ChapterResult
+
+_BUILTIN_DOMAINS = bundled_manifest()["sources"]
 
 def clean_filename(name):
     if not name:
@@ -68,12 +71,13 @@ class BaseFastScraper:
         timeout = kwargs.pop("timeout", None)
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return _http_request(self.session, method, url, headers=headers, policy=self.http_policy, **kwargs)
+        return _http_request(self.session, method, url, headers=headers,
+                             policy=source_http_policy(self.http_policy), **kwargs)
 
     def _download_and_convert_image(self, img_url, save_path, referer):
         """抓一张图并落盘（实现统一在下载后端里，这里保留旧签名与"失败抛异常"的契约）。"""
         backend = ImageSequenceBackend()
-        ctx = FetchContext(policy=self.http_policy, session=self.session)
+        ctx = FetchContext(policy=source_http_policy(self.http_policy), session=self.session)
         target_kwargs = {"referer": referer}
         if referer:
             parsed = urllib.parse.urlparse(referer)
@@ -90,12 +94,12 @@ class BaseFastScraper:
                                  referer_fallbacks=(), progress_callback=None,
                                  cancel_check=None, label="下载图片", policy=None,
                                  http_policy=None):
-        """三个源站共用的图片序列下载：并发 + 续跑 + 失败补一轮。
+        """共用图片序列下载：并发 + 续跑 + 失败补一轮。
 
         旧实现每个源站各抄一份（还各有些差异），这里统一走 `run_download_plan`。
         """
         policy = policy or self._build_download_policy()
-        ctx = FetchContext(policy=http_policy or self.http_policy, session=self.session,
+        ctx = FetchContext(policy=source_http_policy(http_policy or self.http_policy), session=self.session,
                            cancel=cancel_check, progress=progress_callback)
         plan = DownloadPlan(targets=tuple(targets), page_total_hint=len(targets), label=label)
         run = run_download_plan(plan, Path(chapter_dir), policy=policy, ctx=ctx)
@@ -203,6 +207,8 @@ class MovingDomainScraper(BaseFastScraper):
     _SEED_DOMAINS = ()
     _HOST_PATTERN = ""
     _SETTING_KEY = ""
+    _SIGNATURE = ""
+    _REMOTE_DOMAINS = False
 
     def __init__(self, base_domain=None):
         super().__init__()
@@ -218,7 +224,14 @@ class MovingDomainScraper(BaseFastScraper):
 
     @property
     def base_domain(self):
-        return self.domain_resolver.domain or self._cached_domain or self._default_domain
+        return (self.domain_resolver.domain or self._cached_domain
+                or self.domain_resolver.preferred or self._default_domain)
+
+    def apply_external_seeds(self, active_domain, seeds):
+        previous = (self.domain_resolver.preferred, self.domain_resolver.seeds)
+        self.domain_resolver.update_seeds(seeds, preferred=active_domain)
+        if previous != (self.domain_resolver.preferred, self.domain_resolver.seeds):
+            self.domain_resolver.reset_cooldown()
 
     @property
     def base_url(self):
@@ -256,7 +269,7 @@ class MovingDomainScraper(BaseFastScraper):
         # 只有域名探测（probe=True）用短超时无重试策略，正常页面 GET 走主 session/http_policy。
         use_probe = probe and method == "GET"
         session = self._probe_session if use_probe else self.session
-        policy = self._probe_policy if use_probe else self.http_policy
+        policy = source_http_policy(self._probe_policy if use_probe else self.http_policy, probe=use_probe)
         options = dict(kwargs)
         headers = dict(options.pop("headers", None) or self.headers)
         for name in ("Referer", "Origin"):
@@ -351,6 +364,11 @@ class MovingDomainScraper(BaseFastScraper):
                 # 先交给解析器探测首页，避免为每个失效域重复请求整章。
                 resolution = self.domain_resolver.resolve(
                     seed, current=domain, excluded=tried)
+                if not resolution.ok and self._REMOTE_DOMAINS:
+                    from core.sources.domain_sync import domain_sync
+                    if domain_sync.sync_after_failure().ok:
+                        self.domain_resolver.reset_cooldown()
+                        resolution = self.domain_resolver.resolve(seed, current=domain, excluded=tried)
                 if resolution.domain and resolution.domain not in tried:
                     candidates.append(resolution.domain)
         raise requests.RequestException(f"{self.source_name} 无法打开源站页面: " + " / ".join(errors))
@@ -358,12 +376,13 @@ class MovingDomainScraper(BaseFastScraper):
 
 class KlMangaFastScraper(MovingDomainScraper):
     source_name = "KlManga"
-    download_policy_overrides = {"split_long_images": True}
-    _SEED_DOMAINS = ("klmanga.show", "klmanga.si", "klmanga.toys", "klmanga.work",
-                     "klmanga.cam", "klmanga.pics", "klmanga.talk", "klmanga.bio",
-                     "klmanga.buzz", "klmanga.you", "klmanga.blue", "klmanga.voto", "klmanga.mom")
+    download_policy_overrides = {}
+    _DOMAIN_CONFIG = _BUILTIN_DOMAINS["klmanga"]
+    _SEED_DOMAINS = tuple(dict.fromkeys([_DOMAIN_CONFIG["active_domain"], *_DOMAIN_CONFIG["seeds"]]))
     _SETTING_KEY = "klmanga_base_domain"
-    _HOST_PATTERN = r"klmanga\.[a-z0-9-]+"
+    _HOST_PATTERN = _DOMAIN_CONFIG["host_pattern"]
+    _SIGNATURE = _DOMAIN_CONFIG["signature"]
+    _REMOTE_DOMAINS = True
 
     _normalize_domain = staticmethod(normalize_domain)
 
@@ -378,7 +397,7 @@ class KlMangaFastScraper(MovingDomainScraper):
         return self.domain_resolver.extract(url)
 
     def _looks_like_site(self, html_text):
-        return "zing-92-klmanga" in html_text.lower()
+        return self._SIGNATURE in html_text.lower()
 
     def _ensure_domain(self, seed_host=""):
         resolution = self.domain_resolver.resolve(seed_host, current=self.base_domain)
@@ -783,13 +802,16 @@ class KlMangaFastScraper(MovingDomainScraper):
 
 class NicoMangaFastScraper(MovingDomainScraper):
     source_name = "NicoManga"
-    _SEED_DOMAINS = ("nicomanga.com", "nicomanga.net")
-    _HOST_PATTERN = r"nicomanga\.[a-z0-9-]+"
+    _DOMAIN_CONFIG = _BUILTIN_DOMAINS["nicomanga"]
+    _SEED_DOMAINS = tuple(dict.fromkeys([_DOMAIN_CONFIG["active_domain"], *_DOMAIN_CONFIG["seeds"]]))
+    _HOST_PATTERN = _DOMAIN_CONFIG["host_pattern"]
+    _SIGNATURE = _DOMAIN_CONFIG["signature"]
+    _REMOTE_DOMAINS = True
     _SETTING_KEY = "nicomanga_base_domain"
     _MANGA_PATH = re.compile(r"/manga\d+/[^/]+\.html", re.IGNORECASE)
 
     def _looks_like_site(self, html_text):
-        return bool(re.search(r"<title[^>]*>[^<]*nicomanga", html_text, re.IGNORECASE)
+        return bool(re.search(r"<title[^>]*>[^<]*" + re.escape(self._SIGNATURE), html_text, re.IGNORECASE)
                     or re.search(r'/(?:app/manga/|ad-frame/data)', html_text))
 
     def _keyword_from_url(self, url, fallback_title=""):
@@ -1121,203 +1143,6 @@ class NicoMangaFastScraper(MovingDomainScraper):
         return self._download_cover_common(cover_url, manga_url, save_dir)
 
 
-class RawkumaFastScraper(BaseFastScraper):
-    source_name = "Rawkuma"
-    base_url = "https://rawkuma.net"
-
-    def _get_search_nonce(self):
-        library_url = f"{self.base_url}/library/"
-        res = self._request("GET", library_url, headers={**self.headers, "Referer": library_url})
-        res.raise_for_status()
-        match = re.search(r'admin-ajax\.php\?nonce=([a-f0-9]+)&#038;action=search', res.text)
-        return match.group(1) if match else None
-
-    def _extract_search_results(self, html_text):
-        soup = bs4.BeautifulSoup(html_text, 'html.parser')
-        mangas = []
-        seen_urls = set()
-        for el in soup.select('a[href*="/manga/"]'):
-            href = self._abs_url(el.get('href', ''))
-            if not href or '/manga/' not in href or '/chapter-' in href or href in seen_urls:
-                continue
-            title_el = el.select_one('h3')
-            raw_title = ''
-            if title_el:
-                raw_title = title_el.get_text(" ", strip=True)
-            if not raw_title:
-                raw_title = str(el.get('title') or '').strip()
-            if not raw_title:
-                img_el = el.select_one('img')
-                if img_el:
-                    raw_title = str(img_el.get('alt') or '').strip()
-            if not raw_title:
-                raw_title = el.get_text(" ", strip=True)
-            seen_urls.add(href)
-            mangas.append({"title": clean_filename(raw_title), "url": href, "source": self.source_name, "chapter_count": 0})
-        return mangas
-
-    def search(self, keyword):
-        library_url = f"{self.base_url}/library/"
-        search_res = self._request(
-            "POST",
-            f"{self.base_url}/wp-admin/admin-ajax.php?action=advanced_search",
-            headers={**self.headers, "Referer": f"{library_url}?search_term={urllib.parse.quote(keyword)}", "HX-Request": "true", "X-Requested-With": "XMLHttpRequest"},
-            data={"query": keyword},
-        )
-        search_res.raise_for_status()
-        mangas = self._extract_search_results(search_res.text)
-        if not mangas:
-            nonce = self._get_search_nonce()
-            if nonce:
-                fallback_res = self._request("POST", f"{self.base_url}/wp-admin/admin-ajax.php?nonce={nonce}&action=search", headers={**self.headers, "Referer": library_url}, data={"query": keyword})
-                fallback_res.raise_for_status()
-                mangas = self._extract_search_results(fallback_res.text)
-
-        for item in mangas:
-            try:
-                item["chapter_count"] = len(self.get_chapters(item["url"]))
-            except Exception:
-                pass
-        return mangas
-
-    def get_chapters_and_cover(self, manga_url):
-        res = self._request("GET", manga_url)
-        res.raise_for_status()
-        soup = bs4.BeautifulSoup(res.text, 'html.parser')
-
-        cover_url = None
-        img_el = soup.select_one('div[itemprop="image"] img.wp-post-image') or soup.select_one('img.wp-post-image')
-        if img_el and img_el.has_attr('src'):
-            cover_url = self._abs_url(img_el['src'])
-        if not cover_url:
-            og_img = soup.select_one('meta[property="og:image"]')
-            if og_img and og_img.has_attr('content'):
-                cover_url = self._abs_url(og_img['content'])
-
-        chapter_list = soup.select_one('#chapter-list[hx-get]')
-        chapter_html = ""
-        if chapter_list and chapter_list.has_attr('hx-get'):
-            chapter_list_url = self._abs_url(html.unescape(str(chapter_list['hx-get'])).strip())
-            ajax_headers = {**self.headers, "Referer": manga_url, "HX-Request": "true", "X-Requested-With": "XMLHttpRequest"}
-            chapter_res = self._request("GET", chapter_list_url, headers=ajax_headers)
-            chapter_res.raise_for_status()
-            chapter_html = chapter_res.text
-
-        chapter_soup = bs4.BeautifulSoup(chapter_html, 'html.parser') if chapter_html else soup
-        chapter_rows = chapter_soup.select('#chapter-list div[data-chapter-number], div[data-chapter-number]')
-        if not chapter_rows:
-            chapter_rows = chapter_soup.select('a[href*="/manga/"][href*="/chapter-"]')
-
-        chapters = []
-        seen_urls = set()
-        for el in chapter_rows:
-            if el.name == 'a':
-                chap_a = el
-                scope = el
-            else:
-                chap_a = el.select_one('a[href*="/chapter-"]') or el.select_one('a')
-                scope = el
-            if not chap_a:
-                continue
-            read_url = self._abs_url(chap_a.get('href', ''))
-            if not read_url or '/chapter-' not in read_url or read_url in seen_urls:
-                continue
-            seen_urls.add(read_url)
-            title_el = scope.select_one('.font-medium') if hasattr(scope, 'select_one') else None
-            raw_title = (title_el.get_text(" ", strip=True) if title_el else '') or chap_a.get_text(" ", strip=True) or str(chap_a.get('title') or '')
-            dl_url_el = scope.select_one('a[href*="drive.google.com"]') if hasattr(scope, 'select_one') else None
-            dl_url = html.unescape(str(dl_url_el.get('href', ''))) if dl_url_el else ""
-            chapters.append({"title": clean_filename(raw_title), "url": read_url, "dl_url": dl_url, "source": self.source_name})
-        return cover_url, chapters
-
-    def get_chapters(self, manga_url):
-        _, chapters = self.get_chapters_and_cover(manga_url)
-        return chapters
-
-    def download_chapter(self, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None, dl_url=None):
-        chapter_dir = self._chapter_dir(manga_save_path, chapter_title, create=False)
-        target_dl_url = dl_url if dl_url else chapter_url
-
-        # 网盘/直链：交给下载后端判断（不再在这里写 if "drive.google.com" in ...）
-        from core.sources.download import DownloadTarget, backends
-        cloud_target = DownloadTarget(kind="cloud_file", ref=target_dl_url, unpack="zip",
-                                      referer=self.base_url)
-        cloud_backend = backends.for_target(cloud_target)
-        if cloud_backend is not None and cloud_backend.kind == "cloud_file" \
-                and cloud_backend.can_handle(cloud_target) and "drive.google.com" in str(target_dl_url):
-            if progress_callback:
-                progress_callback(0, 100, "检测到网盘直链，正在下载并解包...")
-            outcome = cloud_backend.fetch(cloud_target, chapter_dir, self.download_policy,
-                                          FetchContext(policy=self.http_policy, session=self.session,
-                                                       cancel=cancel_check, progress=progress_callback))
-            if outcome.ok and outcome.extracted:
-                return True, str(chapter_dir)
-            if outcome.error and progress_callback:
-                progress_callback(0, 100, f"网盘下载失败（{outcome.error}），改用章节图片")
-
-        img_urls = []
-        seen = set()
-
-        def normalize_img_url(url):
-            if not url:
-                return None
-            url = url.strip()
-            if not url or url.startswith('data:'):
-                return None
-            if url.startswith('//'):
-                return 'https:' + url
-            if url.startswith('/'):
-                return urllib.parse.urljoin(self.base_url, url)
-            return url
-
-        def is_probable_chapter_image(url):
-            low = url.lower()
-            if not re.search(r'\.(jpg|jpeg|png|webp)(\?|$)', low):
-                return False
-            if any(x in low for x in ["logo", "avatar", "gravatar", "icon", "banner"]):
-                return False
-            return any(x in low for x in ["/chapter-", "/chapter/", "/manga/", "/uploads/"]) or bool(re.search(r'/\d+\.(jpg|jpeg|png|webp)(\?|$)', low))
-
-        def add_img_url(url):
-            norm = normalize_img_url(url)
-            if norm and is_probable_chapter_image(norm) and norm not in seen:
-                seen.add(norm)
-                img_urls.append(norm)
-
-        def collect_from_html(html_text):
-            soup = bs4.BeautifulSoup(html_text, 'html.parser')
-            selectors = ['section[data-image-data="1"] img', 'img.ts-main-image', '.reading-content img', '.rdminimal img', 'section[data-image-data] img', 'section.w-full.flex-col img', '#readerarea img', '.entry-content img', 'img.wp-manga-chapter-img']
-            for selector in selectors:
-                for img in soup.select(selector):
-                    add_img_url(img.get('src'))
-                    add_img_url(img.get('data-src'))
-                    add_img_url(img.get('data-lazy-src'))
-                    add_img_url(img.get('data-original'))
-            for m in re.findall(r'https?://[^"\']+\.(?:jpg|jpeg|png|webp)(?:\?[^"\']*)?', html_text, re.IGNORECASE):
-                add_img_url(m)
-
-        res = self._request("GET", chapter_url, headers={**self.headers, "Referer": self.base_url})
-        res.raise_for_status()
-        collect_from_html(res.text)
-        if not img_urls:
-            self._last_diagnostics = {"reason": "章节页里没有找到图片"}
-            return False, None
-        self._last_expected_pages = len(img_urls)
-        chapter_dir.mkdir(parents=True, exist_ok=True)
-
-        targets = self._image_targets(img_urls, referer=chapter_url)
-        run = self._download_image_sequence(targets, chapter_dir, label="并发下载网页图片",
-                                           progress_callback=progress_callback,
-                                           cancel_check=cancel_check)
-        if run.cancelled:
-            return False, None
-        return (run.saved > 0), str(chapter_dir) if run.saved > 0 else None
-
-    def download_manga_cover(self, manga_url, save_dir, chapter_url=None):
-        cover_url, _ = self.get_chapters_and_cover(manga_url)
-        return self._download_cover_common(cover_url, manga_url, save_dir)
-
-
 # 长图分割只有一份实现（core/utils.py），别在这里再抄一个
 from core.utils import split_image_in_place  # noqa: E402  （兼容旧的 `from fast_scrapers import ...`）
 
@@ -1325,5 +1150,4 @@ from core.utils import split_image_in_place  # noqa: E402  （兼容旧的 `from
 FAST_SCRAPERS = {
     "klmanga": KlMangaFastScraper(),
     "nicomanga": NicoMangaFastScraper(),
-    "rawkuma": RawkumaFastScraper(),
 }

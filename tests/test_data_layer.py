@@ -324,7 +324,7 @@ def test_save_chapters_on_old_schema_preserves_existing_rows():
         def save(helper):
             try:
                 start.wait(3)
-                reports.append(helper.save_chapters(1, iter(chapter_data), "rawkuma"))
+                reports.append(helper.save_chapters(1, iter(chapter_data), "mock_source"))
             finally:
                 helper._database.close_thread_connection()
 
@@ -341,6 +341,48 @@ def test_save_chapters_on_old_schema_preserves_existing_rows():
         finally:
             first._database.close_all()
             second._database.close_all()
+
+
+def test_v2_to_v3_preserves_library_and_tracks_updates_and_reading():
+    from pathlib import Path
+    from unittest.mock import patch
+    from core.database import DBHelper
+    from core.db import Database, migrate
+    from core.db import schema
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder) / "v2.db")
+        legacy = Database(path)
+        with patch.object(schema, "SCHEMA_VERSION", 2):
+            assert migrate(legacy).to_version == 2
+        legacy.execute("INSERT INTO manga (id,title_jp) VALUES (1,'旧作品'),(2,'新作品')")
+        legacy.execute("INSERT INTO chapters (id,manga_id,chapter_str,title_original,source_site,last_read_page,"
+                       "local_path,is_downloaded,page_downloaded) VALUES (7,1,'Ch.1','第1話','rawkuma',4,'saved',1,10)")
+        legacy.close_all()
+        facade = DBHelper(path)
+        try:
+            backup = facade.migration_report.backup_path
+            assert facade.migration_report.to_version == schema.SCHEMA_VERSION and Path(backup).is_file()
+            with closing(sqlite3.connect(backup)) as conn:
+                assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+            assert tuple(facade.conn.execute("SELECT source_site,local_path,last_read_page,page_downloaded "
+                                              "FROM chapters WHERE id=7").fetchone()) == ("rawkuma", "saved", 4, 10)
+            assert not facade.update_reading_progress(2, 7, 9)
+            assert facade.get_chapter_last_read_page(7) == 4
+            assert facade.update_reading_progress(1, 7, 6)
+            recent = facade.list_recent_reading()[0]
+            assert (recent.manga_id, recent.chapter_id, recent.page_index, recent.page_total) == (1, 7, 6, 10)
+            chapter = {"title": "Chapter 2", "url": "https://fixture.test/2", "published_at": "2026-08-01T04:00:00Z"}
+            assert facade.save_chapters(1, [chapter], "fixture").inserted == 1
+            updated = facade.get_manga_detail(1).last_updated_at
+            assert updated == "2026-08-01T04:00:00+00:00"
+            assert facade.save_chapters(1, [chapter], "fixture").unchanged == 1
+            assert facade.get_manga_detail(1).last_updated_at == updated
+            assert facade.get_chapter_models(1)[0].published_at == updated
+            assert not migrate(facade._database).applied
+            assert facade._database.integrity_ok()
+        finally:
+            facade._database.close_all()
 
 
 def _run_all():

@@ -3,7 +3,6 @@ import math
 import os
 import tempfile
 from pathlib import Path
-from PySide6.QtGui import QColor, QImage, QPainter
 
 # 封面识别用到的常量
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')
@@ -66,23 +65,9 @@ def find_local_cover(manga_folder):
 
 
 def guess_source_from_url(url):
-    """根据漫画链接猜来源标识。
-
-    唯一真源是 core/sources 的注册表（新增源站只改那里），这里只是薄封装；
-    注册表加载失败时回落到旧的字串匹配，保证不会因为一个 import 失败就识别不出。
-    """
-    try:
-        from core.sources import registry
-        adapter, key = registry.resolve_url(url)
-        if adapter is not None:
-            return key
-    except Exception:      # noqa: BLE001
-        pass
-    low = str(url or "").lower()
-    for token in ("nicomanga", "klmanga", "rawkuma"):
-        if token in low:
-            return token
-    return ""
+    """从注册表识别链接来源；未知来源返回空串。"""
+    from core.sources import registry
+    return registry.resolve_url(url)[1]
 
 
 def _row_field(row, name, index=None):
@@ -137,7 +122,7 @@ def resolve_cover_path(manga_id, detail=None, folder_name=None, write_back=True)
 
 
 def split_image_in_place(image_path, ratio=None, min_ratio=1.5):
-    """就地分割长条图并删除原图（长图分割的唯一实现）。
+    """就地分割长条图并归档原图（长图分割的唯一实现）。
 
     - `ratio`：目标"高/宽"比例，默认 1600/1115（≈1.4354）；klmanga 的拼条用 1.414；
     - `min_ratio`：高度不超过 `宽度 × min_ratio` 的图片视为正常单页，**原样不动**
@@ -183,7 +168,8 @@ def split_image_in_place(image_path, ratio=None, min_ratio=1.5):
                     with (Path(folder) / name).open("rb") as chunk:
                         while data := chunk.read(64 << 10):
                             handle.write(data)
-            source.unlink()
+            from core.sources.integrity import keep_original
+            keep_original(source, len(outputs))
         return True
     except Exception as error:      # noqa: BLE001
         if source.exists():
@@ -197,6 +183,8 @@ def split_image_in_place(image_path, ratio=None, min_ratio=1.5):
 
 
 def generate_white_cover(path, size=(200, 300)):
+    from PySide6.QtGui import QColor, QImage, QPainter
+
     img = QImage(size[0], size[1], QImage.Format_RGB32)
     img.fill(QColor("#FFFFFF"))
     painter = QPainter(img)

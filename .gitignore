@@ -77,6 +77,8 @@ downloads/
 
 # 3. 忽略本地数据库、日志和快捷方式
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.log
 *.lnk
@@ -103,3 +105,12 @@ docs/*.log
 docs/REFACTOR_PLAN.md
 # 翻译页状态清单：跟着漫画目录走，不进仓库
 .translate_state.json
+config/domains_cache.json
+patrol_report.json
+reports/
+docs/review_*.json
+*.docx
+sources_plugins/*
+!sources_plugins/.gitkeep
+build/
+dist/

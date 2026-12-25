@@ -2052,34 +2052,35 @@ def re_render_with_states(
 
 # --- 测试代码 ---
 if __name__ == '__main__':
-    print("--- 测试渲染核心逻辑 (字体加载和自动字号) ---")
+    logging.basicConfig(level=logging.INFO)
+    logger.info("--- 测试渲染核心逻辑 (字体加载和自动字号) ---")
 
     # 测试字体加载
-    print("\n测试字体加载:")
+    logger.info("\n测试字体加载:")
     font_default = get_font()
-    print(f"默认字体: {type(font_default)}")
+    logger.info(f"默认字体: {type(font_default)}")
     font_custom = get_font(constants.DEFAULT_FONT_RELATIVE_PATH, 30) # 使用常量
-    print(f"宋体 30px: {type(font_custom)}")
+    logger.info(f"宋体 30px: {type(font_custom)}")
     font_cached = get_font(constants.DEFAULT_FONT_RELATIVE_PATH, 30)
-    print(f"宋体 30px (缓存): {type(font_cached)}")
+    logger.info(f"宋体 30px (缓存): {type(font_cached)}")
     font_fail = get_font("non_existent.ttf", 20)
-    print(f"无效字体: {type(font_fail)}")
+    logger.info(f"无效字体: {type(font_fail)}")
 
     # 测试自动字号
-    print("\n测试自动字号:")
+    logger.info("\n测试自动字号:")
     text_short = "短文本"
     text_long_v = "这是一段非常非常非常非常非常非常非常非常非常非常非常非常长的竖排测试文本内容"
     text_long_h = "This is a very very very very very very very very very very very very long horizontal test text content"
     bubble_w, bubble_h = 100, 200
 
     size_short = calculate_auto_font_size(text_short, bubble_w, bubble_h, 'vertical')
-    print(f"短文本竖排 ({bubble_w}x{bubble_h}): {size_short}px")
+    logger.info(f"短文本竖排 ({bubble_w}x{bubble_h}): {size_short}px")
 
     size_long_v = calculate_auto_font_size(text_long_v, bubble_w, bubble_h, 'vertical')
-    print(f"长文本竖排 ({bubble_w}x{bubble_h}): {size_long_v}px")
+    logger.info(f"长文本竖排 ({bubble_w}x{bubble_h}): {size_long_v}px")
 
     size_long_h = calculate_auto_font_size(text_long_h, bubble_w, bubble_h, 'horizontal')
-    print(f"长文本横排 ({bubble_w}x{bubble_h}): {size_long_h}px")
+    logger.info(f"长文本横排 ({bubble_w}x{bubble_h}): {size_long_h}px")
 
     size_long_h_wide = calculate_auto_font_size(text_long_h, 300, 100, 'horizontal')
-    print(f"长文本横排宽气泡 (300x100): {size_long_h_wide}px")
+    logger.info(f"长文本横排宽气泡 (300x100): {size_long_h_wide}px")

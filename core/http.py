@@ -17,11 +17,17 @@ from dataclasses import dataclass
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
 import requests
-import truststore
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from core.ratelimit import CancelWatcher
+
+try:
+    import truststore
+except ModuleNotFoundError as error:
+    if error.name != "truststore":
+        raise
+    truststore = None
 
 logger = logging.getLogger("manga.http")
 
@@ -38,6 +44,7 @@ class HttpPolicy:
     retry_statuses: Tuple[int, ...] = (429, 500, 502, 503, 504)
     max_bytes: int = 64 << 20                       # 单文件上限（防超大图把内存吃满）
     range_chunk_size: int = 0
+    proxy: str = ""
 
     def as_requests_timeout(self) -> Tuple[float, float]:
         return self.timeout
@@ -47,7 +54,15 @@ class SystemTrustAdapter(HTTPAdapter):
     """使用系统信任链，保留 Requests 对显式 CA 文件的支持。"""
 
     def __init__(self, **kwargs):
-        self._ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if "truststore" in ssl.SSLContext.__module__.split("."):
+            self._ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            self.tls_backend = "truststore"
+        elif truststore is not None:
+            self._ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            self.tls_backend = "truststore"
+        else:
+            self._ssl_context = ssl.create_default_context()
+            self.tls_backend = "Python SSL with system certificates"
         super().__init__(**kwargs)
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
@@ -85,6 +100,8 @@ def request(session: requests.Session, method: str, url: str, *,
     """发请求（自动超时 + 结构化错误信息）。"""
     policy = policy or HttpPolicy()
     kwargs.setdefault("timeout", policy.as_requests_timeout())
+    if policy.proxy:
+        kwargs.setdefault("proxies", {"http": policy.proxy, "https": policy.proxy})
     if not policy.verify_tls:
         kwargs.setdefault("verify", False)
     try:
@@ -97,7 +114,8 @@ def request(session: requests.Session, method: str, url: str, *,
 def fetch_bytes(session: requests.Session, url: str, *,
                 referer: Optional[str] = None, policy: Optional[HttpPolicy] = None,
                 origin: Optional[str] = None,
-                cancelled: Optional[Callable[[], bool]] = None) -> Tuple[Optional[bytes], str]:
+                cancelled: Optional[Callable[[], bool]] = None,
+                allow_redirects: bool = True) -> Tuple[Optional[bytes], str]:
     """取二进制内容，返回 (bytes, error)；超过上限或失败时 bytes 为 None。"""
     policy = policy or HttpPolicy()
     headers: Dict[str, str] = {}
@@ -107,7 +125,7 @@ def fetch_bytes(session: requests.Session, url: str, *,
         headers["Origin"] = origin
     if cancelled and cancelled():
         return None, "已取消"
-    if policy.range_chunk_size:
+    if policy.range_chunk_size and allow_redirects:
         try:
             content = _fetch_by_range(session, url, headers, policy, cancelled)
             if content is not None:
@@ -117,7 +135,10 @@ def fetch_bytes(session: requests.Session, url: str, *,
     try:
         if cancelled and cancelled():
             return None, "已取消"
-        with request(session, "GET", url, policy=policy, headers=headers or None, stream=True) as response:
+        with request(session, "GET", url, policy=policy, headers=headers or None, stream=True,
+                     allow_redirects=allow_redirects) as response:
+            if not allow_redirects and 300 <= response.status_code < 400:
+                return None, "远端配置地址不允许重定向"
             response.raise_for_status()
             return _read_bytes(response, policy.max_bytes, cancelled), ""
     except (requests.RequestException, ValueError) as error:

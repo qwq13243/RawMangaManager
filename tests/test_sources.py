@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,7 +31,7 @@ def test_registry_resolution():
         "https://nicomanga.com/manga-abc/chapter-1.html": "nicomanga",
         "https://www.nicomanga.net/manga42/book.html": "nicomanga",
         "https://unknown.example/nicomanga.com/book": "",
-        "https://rawkuma.net/manga/x/chapter-5/": "rawkuma",
+        "https://rawkuma.net/manga/x/chapter-5/": "",
         "D:/漫画/local/folder": "",
         "https://unknown.example/x": "",
         "": "",
@@ -43,16 +44,15 @@ def test_registry_resolution():
 def test_registry_hint_fallback():
     adapter, key = registry.resolve_url("https://unknown.example/x", hint="KlManga")
     assert key == "klmanga", "别名（驼峰写法）要能解析"
-    adapter, key = registry.resolve_url("https://unknown.example/x", hint="Rawkuma")
-    assert key == "rawkuma"
+    assert registry.resolve_url("https://rawkuma.net/manga/x", hint="Rawkuma") == (None, "")
 
 
 def test_registry_capabilities_and_labels():
     keys = [a.key for a in registry.all()]
-    assert keys == ["klmanga", "nicomanga", "rawkuma"]
+    assert keys == ["klmanga", "nicomanga", "naverko", "rawdevart", "thirteendl", "mangazip"]
     searchable = [a.key for a in registry.searchable()]
-    assert searchable == ["klmanga", "nicomanga"]
-    assert registry.get("rawkuma") is not None and not registry.get("rawkuma").capabilities.search
+    assert searchable == ["klmanga", "nicomanga", "naverko", "rawdevart", "thirteendl", "mangazip"]
+    assert registry.get("rawkuma") is None
     klmanga = registry.get("klmanga")
     assert klmanga.label == "KlManga"
     assert klmanga.capabilities.host_pattern == r"klmanga\.[a-z0-9-]+"
@@ -231,7 +231,7 @@ def test_image_backend_uses_referer_and_url_fallbacks():
 def test_run_download_plan_resume_and_retry():
     from core.sources.context import FetchContext
     from core.sources.download import (DownloadPlan, DownloadPolicy, DownloadTarget,
-                                       build_image_targets, run_download_plan)
+                                       build_image_targets, observe_transfers, run_download_plan)
     server, base = _download_server()
     tmp = tempfile.mkdtemp(prefix="rmm_plan_")
     try:
@@ -243,15 +243,20 @@ def test_run_download_plan_resume_and_retry():
         targets = build_image_targets([f"{base}/1.jpg", f"{base}/2.jpg", f"{base}/3.jpg"],
                                       referer=f"{base}/")
         plan = DownloadPlan(targets=tuple(targets), page_total_hint=len(targets))
-        run = run_download_plan(plan, tmp, policy=policy, ctx=ctx)
+        transferred = []
+        with observe_transfers(transferred.append):
+            run = run_download_plan(plan, tmp, policy=policy, ctx=ctx)
         assert run.saved == 3, f"三张都要下到，实际 {run.saved}（{run.errors}）"
         assert run.ok and run.failed == 0
         assert sorted(os.listdir(tmp)) == ["001.jpg", "002.jpg", "003.jpg"]
+        assert len(transferred) == 3 and all(size > 0 for size in transferred)
 
         # 续跑：文件都在，不该再发请求
         _DownloadHandler.hits.clear()
-        again = run_download_plan(plan, tmp, policy=policy, ctx=ctx)
+        with observe_transfers(transferred.append):
+            again = run_download_plan(plan, tmp, policy=policy, ctx=ctx)
         assert again.skipped == 3 and again.saved == 3
+        assert len(transferred) == 3
         assert not _DownloadHandler.hits, "已经下过的图不该重复下载"
 
         # 失败补一轮：第一轮 500，第二轮成功
@@ -531,6 +536,46 @@ def test_default_tls_uses_system_trust_and_verifies_certificates():
     assert HttpPolicy().verify_tls and session.verify
     assert verified["cert_reqs"] == "CERT_REQUIRED"
     assert verified["ssl_context"].check_hostname
+    import ssl
+    verified["ssl_context"].verify_mode = ssl.CERT_REQUIRED
+    assert verified["ssl_context"].verify_mode == ssl.CERT_REQUIRED
+
+
+def test_https_stays_verified_when_truststore_is_unavailable():
+    probe = """
+import ssl
+import sys
+from importlib import import_module
+from importlib.abc import MetaPathFinder
+
+ssl_module = ssl.SSLContext.__module__
+if 'truststore' in ssl_module.split('.'):
+    import_module(ssl_module.rsplit('.', 1)[0]).extract_from_ssl()
+
+class BlockTruststore(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'truststore':
+            raise ModuleNotFoundError('truststore hidden for this test', name=fullname)
+
+sys.meta_path.insert(0, BlockTruststore())
+import requests
+from core.http import build_session, truststore
+
+assert truststore is None
+with build_session() as session:
+    prepared = session.prepare_request(requests.Request('GET', 'https://example.com'))
+    adapter = session.get_adapter(prepared.url)
+    _, verified = adapter.build_connection_pool_key_attributes(prepared, session.verify)
+    assert type(verified['ssl_context']).__module__ == 'ssl'
+    assert adapter.tls_backend == 'Python SSL with system certificates'
+    assert session.verify is True and verified['cert_reqs'] == 'CERT_REQUIRED'
+    assert verified['ssl_context'].verify_mode == ssl.CERT_REQUIRED
+    assert verified['ssl_context'].check_hostname
+    _, custom_ca = adapter.build_connection_pool_key_attributes(prepared, 'custom.pem')
+    assert custom_ca['ca_certs'] == 'custom.pem' and 'ssl_context' not in custom_ca
+"""
+    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, "-c", probe], cwd=project_dir, check=True, timeout=30)
 
 
 def test_cancelled_download_waits_for_active_writes():
@@ -580,6 +625,160 @@ def test_cancelled_image_attempt_is_skipped_before_request():
                                            dest, DownloadPolicy(), ctx)
     assert outcome.ok is False and "取消" in outcome.error
     assert not os.path.exists(dest)
+
+
+def test_domain_manifest_sync_validates_and_preserves_last_good_cache():
+    from copy import deepcopy
+    from pathlib import Path
+    from core.sources.domain_sync import DomainSyncService, bundled_manifest, parse_manifest
+    from core.sources.registry import SourceRegistry
+    from tools.patrol_sources import PatrolSettings
+
+    config = deepcopy(bundled_manifest())
+    entry = config["sources"]["klmanga"]
+    entry["active_domain"] = "klmanga.fixture"
+    source_registry = SourceRegistry()
+    scraper = source_registry.get("klmanga").scraper
+    scraper.domain_resolver.last_failed = True
+    scraper.domain_resolver.last_probe_at = time.time()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "config" / "domains_cache.json"
+        service = DomainSyncService(path, source_registry, PatrolSettings(http_proxy="http://127.0.0.1:7897"))
+        with patch("core.sources.domain_sync.fetch_bytes", return_value=(json.dumps(config).encode(), "")) as fetch:
+            result = service.sync_remote("https://example.test/domains.json")
+            assert fetch.call_args.kwargs["policy"].proxy.endswith(":7897")
+        assert result.ok and "klmanga" in result.updated
+        assert scraper.domain_resolver.candidates()[0] == "klmanga.fixture"
+        assert not scraper.domain_resolver.last_failed and scraper.domain_resolver.last_probe_at == 0
+        saved = path.read_bytes()
+        assert parse_manifest(saved)["sources"]["klmanga"]["active_domain"] == "klmanga.fixture"
+        entry["active_domain"] = "unrelated.example"
+        with patch("core.sources.domain_sync.fetch_bytes", return_value=(json.dumps(config).encode(), "")):
+            assert not service.sync_remote("https://example.test/domains.json").ok
+        assert path.read_bytes() == saved
+
+
+def test_source_request_recovers_from_a_new_remote_seed_only_once():
+    from copy import deepcopy
+    from pathlib import Path
+    from core.sources.domain_sync import DomainSyncService, bundled_manifest
+    from core.sources.registry import SourceRegistry
+    from tools.patrol_sources import PatrolSettings
+
+    source_registry = SourceRegistry()
+    scraper = source_registry.get("klmanga").scraper
+    initial, path = "https://klmanga.old", "/manga-raw/book/"
+    incoming = "https://klmanga.fixture"
+    config = deepcopy(bundled_manifest())
+    config["sources"]["klmanga"]["active_domain"] = "klmanga.fixture"
+    theme = 'zing-92-klmanga <div class="chapter-box"><a href="/manga-raw/book/chapter-1/">第1話</a></div>'
+
+    def response(_session, _method, url, **_kwargs):
+        return _site_response(url, theme) if url.startswith(incoming) else _site_response(url, status=503)
+
+    with tempfile.TemporaryDirectory() as folder:
+        service = DomainSyncService(Path(folder) / "domains_cache.json", source_registry, PatrolSettings())
+        with (patch("core.sources.domain_sync.domain_sync", service),
+              patch("core.sources.domain_sync.fetch_bytes", return_value=(json.dumps(config).encode(), "")) as fetch,
+              patch("fast_scrapers._http_request", side_effect=response),
+              patch("core.database.db.set_setting")):
+            scraper.domain_resolver.seeds = ("klmanga.old",)
+            scraper.domain_resolver.preferred = ""
+            scraper.domain_resolver.domain = ""
+            scraper.domain_resolver.ready = False
+            scraper.domain_resolver.reset_cooldown()
+            assert scraper.get_chapters(initial + path)[0]["url"] == incoming + path + "chapter-1/"
+            assert not service.sync_after_failure().ok
+            assert fetch.call_count == 1
+
+
+def test_headless_patrol_checks_the_search_and_chapter_path():
+    from copy import deepcopy
+    from core.sources.domain_sync import bundled_manifest
+    from core.sources.registry import SourceRegistry
+    from tools.patrol_sources import patrol
+
+    entry = deepcopy(bundled_manifest()["sources"]["klmanga"])
+    site = "https://" + entry["active_domain"]
+    theme = 'zing-92-klmanga '
+    book = '/manga-raw/book/'
+
+    def response(_session, _method, url, **_kwargs):
+        html = {site + '/': theme,
+                site + '/?s=book': theme + '<a href="/manga-raw/book/" class="thumb d-block mb-3"><img alt="Book"></a>',
+                site + book: theme + '<div class="chapter-box"><a href="/manga-raw/book/chapter-1/">第1話</a></div>'}
+        return _site_response(url, html[url])
+
+    with patch("fast_scrapers._http_request", side_effect=response), patch("core.database.db.set_setting"):
+        result = patrol({"klmanga": entry}, SourceRegistry(), "book")["klmanga"]
+    assert result["ok"] and result["attempts"][0]["chapters"] == 1
+
+
+def test_json_plugin_import_search_chapters_download_plan_and_remove():
+    from pathlib import Path
+    from types import SimpleNamespace
+    from core.sources.registry import SourceRegistry
+
+    config = {"schema_version": 1, "key": "fixture", "label": "Fixture source",
+              "host_pattern": r"fixture\.test", "seeds": ["fixture.test"], "signature": "marker",
+              "rules": {"search": {"url_template": "https://{domain}/?s={keyword}",
+                                   "item_selector": "article", "title_selector": "a", "url_selector": "a@href"},
+                        "chapters": {"item_selector": "li a", "title_selector": "@text", "url_selector": "@href"},
+                        "images": {"img_selector": ".pages img", "attrs": ["data-src", "src"],
+                                   "exclude_substrings": ["logo"]}}}
+    base = "https://fixture.test"
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "fixture.source.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        source_registry = SourceRegistry(Path(folder) / "installed")
+        adapter = source_registry.import_plugin_file(str(path))
+        assert adapter.origin == "json_plugin" and source_registry.resolve_url(base + "/book")[0] is adapter
+        pages = {base + "/?s=book+title": 'marker <article><a href="/book">Book</a></article>',
+                 base + "/book": 'marker <li><a href="/chapter/1">第1話</a></li>',
+                 base + "/chapter/1": 'marker <div class="pages"><img data-src="/one.jpg"><img src="/logo.jpg"></div>'}
+        with (patch("fast_scrapers._http_request", side_effect=lambda _s, _m, url, **_: _site_response(url, pages[url])),
+              patch("core.database.db.set_setting"),
+              patch.object(adapter.scraper, "_download_image_sequence", return_value=SimpleNamespace(cancelled=False, saved=1)) as download):
+            result = adapter.search("book title")[0]
+            chapter = adapter.list_chapters(result["url"])[0]
+            assert chapter["url"] == base + "/chapter/1"
+            assert adapter.scraper.download_chapter(folder, chapter["title"], chapter["url"])[0]
+            assert [page.ref for page in download.call_args.args[0]] == [base + "/one.jpg"]
+        source_registry.reload_plugins()
+        assert source_registry.get("fixture") is not adapter
+        assert source_registry.remove_plugin("fixture")
+        assert source_registry.resolve_url(base + "/book") == (None, "") and not source_registry.remove_plugin("klmanga")
+
+
+def test_python_plugin_errors_are_isolated_and_registration_is_atomic():
+    from pathlib import Path
+    from core.sources.registry import SourceRegistry
+
+    plugin = '''from core.sources.registry import SourceSpec
+from fast_scrapers import BaseFastScraper
+class Scraper(BaseFastScraper):
+    def search(self, keyword):
+        return [{"title": keyword, "url": "https://py-fixture.test/book"}]
+    def get_chapters_and_cover(self, manga_url):
+        return None, []
+def register_source(registry):
+    registry.register(SourceSpec("fixture_py", "Fixture Python", substring=("py-fixture.test",)), Scraper(), origin="plugin")
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        installed = root / "installed"
+        installed.mkdir()
+        (installed / "broken.py").write_text(plugin + "\nraise RuntimeError('broken fixture')", encoding="utf-8")
+        (installed / "broken.source.json").write_text("{", encoding="utf-8")
+        source_registry = SourceRegistry(installed)
+        assert len(source_registry.all()) == 6
+        assert set(source_registry.plugin_errors) == {"broken.py", "broken.source.json"}
+        source = root / "fixture.py"
+        source.write_text(plugin, encoding="utf-8")
+        adapter = source_registry.import_plugin_file(str(source))
+        assert adapter.origin == "py_plugin" and adapter.search("found")[0]["title"] == "found"
+        assert source_registry.remove_plugin("fixture_py")
+        assert not (installed / source.name).exists()
 
 
 def _run_all():

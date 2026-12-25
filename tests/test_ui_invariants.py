@@ -1184,6 +1184,8 @@ def test_cover_service_set_cover_writes_db():
 
 def test_settings_dialog_persists_detector_and_detect_size():
     _prepare_db(manga_count=0, chapters=0)
+    # Other tests explicitly opt in to remote glossary extraction in this shared test DB.
+    get_db().set_setting("saber_auto_glossary", "0")
     try:
         from ui.settings_dialog import SettingsDialog
         db = get_db()
@@ -1204,7 +1206,7 @@ def test_settings_dialog_persists_detector_and_detect_size():
         dlg2 = SettingsDialog()
         assert dlg2.detector_combo.currentData() == "rtdetr"
         assert dlg2.detect_size_combo.currentData() == 2048
-        assert dlg2.cb_auto_glossary.isChecked() is True
+        assert dlg2.cb_auto_glossary.isChecked() is False
         assert dlg2.cb_glossary_api_enabled.isChecked() is False
         assert dlg2.glossary_model_combo.isEnabled() is False
         assert dlg2.glossary_proxy_input.isEnabled() is True, "代理输入框在未启用独立 API 时也应可用（供 Bangumi 使用）"
@@ -1433,6 +1435,54 @@ def test_reader_resolves_retranslate_paths_for_raw_and_trans():
         _cleanup()
 
 
+def test_reader_preserves_existing_translation_on_failed_regeneration():
+    from pathlib import Path
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from app.services.translation_state import STATE_FILE_NAME, load_page_states, save_page_states
+    from core.tasks import JobContext
+    from reader import _SinglePageRetranslateThread
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        translated = root / "page.jpg"
+        translated.write_bytes(b"previous translation")
+        state_path = root / STATE_FILE_NAME
+        original_state = {translated.name: {"status": "ok", "attempts": 1, "failed_bubbles": 0, "updated": 1.0}}
+        save_page_states(state_path, original_state)
+
+        def render(_source, output, *, stats, **_options):
+            Path(output).write_bytes(b"result")
+            stats.update(failed_bubbles=2, translated_ok=1)
+            return True
+
+        worker = _SinglePageRetranslateThread((str(root / "raw.jpg"), str(translated)))
+        context = JobContext(worker.spec, Event(), lambda *_: None)
+        pipeline = SimpleNamespace(process_image=render)
+        with (patch("core.saber.pipeline.get_shared_pipeline", return_value=pipeline),
+              patch("core.saber.pipeline.release_gpu_memory")):
+            result = worker.execute(context)
+        assert not result.ok
+        assert translated.read_bytes() == b"previous translation"
+        assert load_page_states(state_path) == original_state
+        assert not list(root.glob(".retranslate-*"))
+
+        state_path.unlink()
+
+        def render_complete(_source, output, *, stats, **_options):
+            Path(output).write_bytes(b"complete translation")
+            stats.update(failed_bubbles=0, translated_ok=2)
+            return True
+
+        pipeline.process_image = render_complete
+        with (patch("core.saber.pipeline.get_shared_pipeline", return_value=pipeline),
+              patch("core.saber.pipeline.release_gpu_memory")):
+            refreshed = worker.execute(context)
+        assert refreshed.ok and translated.read_bytes() == b"complete translation"
+        assert load_page_states(state_path)[translated.name]["status"] == "ok"
+
+
 def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
     """整卷重翻中途停止后，再点翻译选中/启动机翻必须从断点页续翻，绝不回退第 1 页；
     并且续翻完成后跨中断累积的台词缓存完整保存并在结束后清理。"""
@@ -1557,6 +1607,7 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
                 return True
 
         worker2.pipeline = _ResumePipeline()
+        db.set_setting("saber_auto_glossary", "1")
         glossary_seen = []
 
         def _fake_glossary_llm(system_prompt, user_prompt, **kwargs):
@@ -1576,6 +1627,49 @@ def test_force_retranslate_cancel_resumes_from_checkpoint_not_page_one():
         assert "上原勇紀" in (detail_after["glossary"] or ""), "章末术语提取结果应写入漫画术语表"
     finally:
         _cleanup()
+
+
+def test_reader_composes_unequal_pages_without_a_gap():
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QColor, QPixmap
+    from reader import MangaReader
+
+    left, right = QPixmap(8, 13), QPixmap(7, 7)
+    left.fill(QColor("#ffff99"))
+    right.fill(QColor("#aa77ff"))
+    spread = MangaReader._compose_spread(left, right).toImage()
+    assert spread.size() == QSize(15, 13)
+    assert [spread.pixelColor(column, 6).name() for column in (7, 8)] == ["#ffff99", "#aa77ff"]
+    assert spread.pixelColor(8, 2).alpha() == spread.pixelColor(8, 10).alpha() == 0
+    assert spread.pixelColor(8, 3).alpha() == spread.pixelColor(8, 9).alpha() == 255
+    assert MangaReader._compose_spread(QPixmap(), right).cacheKey() == right.cacheKey()
+
+
+def test_glossary_badges_paint_three_distinct_sources():
+    from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
+    from ui.glossary_dialog import SourceBadgeDelegate
+    from ui.theme import build_global_qss
+
+    table = QTableWidget(3, 1)
+    table.setStyleSheet(build_global_qss())
+    table.setItemDelegateForColumn(0, SourceBadgeDelegate(table))
+    expected = (("manual", "手动", "#e0f2fe"), ("web", "联网", "#dcfce7"), ("auto", "自动", "#ffedd5"))
+    for row, (source, label, _) in enumerate(expected):
+        item = QTableWidgetItem(label)
+        item.setData(Qt.UserRole, source)
+        table.setItem(row, 0, item)
+    table.show()
+    try:
+        _app.processEvents()
+        rendered = table.viewport().grab()
+        image = rendered.toImage()
+        dpr = rendered.devicePixelRatio()
+        for row, (_, label, color) in enumerate(expected):
+            point = table.visualItemRect(table.item(row, 0)).center()
+            margin = table.fontMetrics().horizontalAdvance(label) // 2 + 5
+            assert image.pixelColor(round((point.x() - margin) * dpr), round(point.y() * dpr)).name() == color
+    finally:
+        table.close()
 
 
 def _run_all():

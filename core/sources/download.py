@@ -2,7 +2,7 @@
 
 旧实现把"怎么下"写死在三个爬虫类里：
 - 同一段"并发下载 + 已经存在就跳过 + 转 JPEG + 原子改名"抄了三遍，细节还不一样；
-- 网盘直链判断是 `if "drive.google.com" in dl_url`（散落在 Rawkuma 里）；
+- 网盘直链判断散落在各个爬虫里；
 - 想加一种新下载方式（BT / 网盘 / 镜像代理）必须改爬虫和 worker。
 
 现在：`DownloadTarget` 描述"要下什么"，`DownloadBackend.can_handle()` 决定"谁来下"，
@@ -20,6 +20,8 @@ import threading
 import zipfile
 from concurrent.futures import (ThreadPoolExecutor, TimeoutError as FuturesTimeoutError,
                                 as_completed)
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -36,6 +38,16 @@ from .context import AssetResult, ChapterRef, FetchContext
 logger = logging.getLogger("manga.sources.download")
 
 _IMAGE_TARGET_KINDS = ("images", "mirror_proxy")
+_transfer_observer = ContextVar("transfer_observer", default=None)
+
+
+@contextmanager
+def observe_transfers(observer):
+    token = _transfer_observer.set(observer)
+    try:
+        yield
+    finally:
+        _transfer_observer.reset(token)
 
 
 @dataclass(frozen=True)
@@ -101,17 +113,23 @@ class DownloadPolicy:
     def from_settings(cls) -> "DownloadPolicy":
         """从设置表读（读不到就用默认值），设置页以后可以直接暴露这些键。"""
         policy = cls()
-        try:
-            from core.database import db
-            concurrency = int(db.get_setting("download_concurrency", str(policy.concurrency)) or 0)
-            split = db.get_setting("download_split_long_images", "1") == "1"
-            ratio = float(db.get_setting("download_split_ratio", str(policy.split_ratio)) or 0)
-        except Exception:      # noqa: BLE001  设置读不到不该影响下载
-            return policy
+        from core.database import db
+
+        def number(key, default, cast):
+            try:
+                return cast(db.get_setting(key, str(default)))
+            except (TypeError, ValueError):
+                return default
+
+        concurrency = number("download_concurrency", policy.concurrency, int)
+        split = db.get_setting("download_split_long_images", "1") == "1"
+        ratio = number("download_split_ratio", policy.split_ratio, float)
+        retry_count = max(0, min(12, number("retry_count", 3, int)))
         return replace(policy,
                        concurrency=max(1, min(16, concurrency or policy.concurrency)),
                        split_long_images=split,
-                       split_ratio=ratio or policy.split_ratio)
+                       split_ratio=ratio or policy.split_ratio,
+                       retry=replace(policy.retry, max_attempts=max(1, retry_count)))
 
 
 @dataclass
@@ -280,7 +298,7 @@ class CloudFileBackend(DownloadBackend):
                 archive_path = staging / "temp_download.zip"
                 if file_id and urlsplit(url).hostname in ("drive.google.com", "docs.google.com"):
                     import gdown
-                    gdown.download(id=file_id, output=str(archive_path), quiet=True,
+                    gdown.download(id=file_id, output=str(archive_path), quiet=True, proxy=ctx.policy.proxy or None,
                                    use_cookies=False, progress=check_download)
                 else:
                     ctx.acquire_slot()
@@ -300,7 +318,7 @@ class CloudFileBackend(DownloadBackend):
                     contents.mkdir()
                     files = self._extract_zip(archive_path, contents, ctx)
                     self._publish_files(contents, dest, files, ctx)
-                    return AssetResult(ok=True, path=dest, extracted=len(files),
+                    return AssetResult(ok=True, path=dest, extracted=len(files), bytes_written=size,
                                        diagnostics={"unpacked": True})
 
                 self._publish_files(staging, dest, [Path(archive_path.name)], ctx)
@@ -479,6 +497,7 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
     ctx = ctx or FetchContext()
     dest_dir = Path(dest_dir)
     result = DownloadRunResult(expected=plan.page_total_hint or len(plan.targets))
+    observer = _transfer_observer.get()
 
     images = [target for target in plan.targets
               if registry.for_target(target) is not None
@@ -497,6 +516,8 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
         outcome = registry.fetch(target, dest_dir, policy, ctx)
         if outcome.ok:
             result.saved += max(1, outcome.extracted)
+            if observer and outcome.bytes_written:
+                observer(outcome.bytes_written)
         else:
             result.failed += 1
             result.errors.append(outcome.error)
@@ -511,11 +532,10 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
     pending: List[DownloadTarget] = []
     for target in images:
         path = _target_path(target)
-        split_paths = (path.with_name(f"{path.stem}_{index:03d}{path.suffix}") for index in (0, 1))
-        has_original = path.is_file() and path.stat().st_size > 0
-        has_split = (policy.split_long_images and not has_original
-                     and all(part.is_file() and part.stat().st_size > 0 for part in split_paths))
-        if policy.resume and (has_original or has_split):
+        from .integrity import resume_ok, repair_split
+        if policy.resume and not path.exists():
+            repair_split(path, policy.split_ratio)
+        if policy.resume and resume_ok(path):
             result.skipped += 1
             result.saved += 1
             continue
@@ -524,14 +544,14 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
     if result.skipped and ctx.progress is not None:
         ctx.report(result.saved, result.expected, f"续传：已存在 {result.skipped} 张")
 
-    def _download_one(target: DownloadTarget) -> Tuple[DownloadTarget, bool, str]:
+    def _download_one(target: DownloadTarget) -> AssetResult:
         backend = registry.for_target(target)
         if backend is None:
-            return target, False, f"没有能处理 {target.kind} 的下载后端"
+            return AssetResult(error=f"没有能处理 {target.kind} 的下载后端")
         outcome = backend.fetch(target, _target_path(target), policy, ctx)
         if outcome.ok and policy.split_long_images:
             _maybe_split(_target_path(target), policy)
-        return target, outcome.ok, outcome.error
+        return outcome
 
     failed_targets: List[DownloadTarget] = []
     workers = max(1, min(int(policy.concurrency or 1), len(pending) or 1))
@@ -553,14 +573,16 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
                 remaining.discard(future)
                 target = futures[future]
                 try:
-                    _target, ok, error = future.result()
+                    outcome = future.result()
                 except Exception as error:      # noqa: BLE001
-                    ok, error = False, describe_error(error)
-                if ok:
+                    outcome = AssetResult(error=describe_error(error))
+                if outcome.ok:
                     result.saved += 1
+                    if observer and outcome.bytes_written:
+                        observer(outcome.bytes_written)
                 else:
                     failed_targets.append(target)
-                    result.errors.append(f"{target.ref[:80]}: {error}")
+                    result.errors.append(f"{target.ref[:80]}: {outcome.error}")
                 ctx.report(result.saved, result.expected,
                            f"{plan.label}: {result.saved}/{result.expected}")
         finally:
@@ -574,9 +596,11 @@ def run_download_plan(plan: DownloadPlan, dest_dir, *, policy: Optional[Download
             if ctx.cancelled():
                 result.cancelled = True
                 break
-            _target, ok, error = _download_one(target)
-            if ok:
+            outcome = _download_one(target)
+            if outcome.ok:
                 result.saved += 1
+                if observer and outcome.bytes_written:
+                    observer(outcome.bytes_written)
             else:
                 still_failed.append(target)
             ctx.report(result.saved, result.expected, f"补下失败图片: {result.saved}/{result.expected}")

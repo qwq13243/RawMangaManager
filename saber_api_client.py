@@ -1,5 +1,7 @@
 from PySide6.QtCore import Signal
 import os
+import tempfile
+import shutil
 import logging
 import re
 import time
@@ -29,8 +31,12 @@ class TranslationWorker(JobThread):
     finished_all = Signal()
 
     def __init__(self, tasks, *, exclusive_group="translate", key=None):
+        tasks = list(tasks or ())
+        manga_ids = tuple(sorted({int(task["manga_id"]) for task in tasks if task.get("manga_id")}))
+        chapter_ids = tuple(int(task["cap_id"]) for task in tasks if task.get("cap_id"))
         super().__init__(JobSpec(key=key or f"translate:{int(__import__('time').time() * 1000) % 10_000_000}",
-                                 kind=JobKind.TRANSLATE, payload={"count": len(tasks or [])},
+                                 kind=JobKind.TRANSLATE, payload={"count": len(tasks), "manga_ids": manga_ids,
+                                                                  "chapter_ids": chapter_ids},
                                  exclusive_group=exclusive_group, label="翻译"))
         self.tasks = tasks
         self.pipeline = None
@@ -45,8 +51,12 @@ class TranslationWorker(JobThread):
         super().cancel()
 
     def execute(self, ctx) -> JobResult:
-        self._run_tasks(ctx)
-        return JobResult(ok=True, summary=f"翻译结束（{len(self.tasks or [])} 章）")
+        completed = self._run_tasks(ctx)
+        total = len(self.tasks)
+        status = "翻译已取消" if ctx.cancelled else "翻译结束"
+        return JobResult(ok=not ctx.cancelled and completed == total,
+                         summary=f"{status}（完成 {completed}/{total} 章）",
+                         details={"completed": completed, "total": total, "cancelled": ctx.cancelled})
 
     def _run_tasks(self, ctx):
         # 复用进程级共享管线，避免每次新建任务重复把 DBNet/RT-DETR/MangaOCR 副本堆进显存导致爆显存卡机
@@ -59,13 +69,13 @@ class TranslationWorker(JobThread):
         page_retries = saber_config.translate_page_retries
 
         try:
-            self._run_tasks_body(ctx, total, saber_config, page_retries, release_gpu_memory)
+            return self._run_tasks_body(ctx, total, saber_config, page_retries, release_gpu_memory)
         finally:
             release_gpu_memory()
             self.finished_all.emit()
 
     def _run_tasks_body(self, ctx, total, saber_config, page_retries, release_gpu_memory):
-
+        completed_chapters = 0
         for i, task in enumerate(self.tasks):
             if ctx.cancelled:
                 self.log_signal.emit("翻译任务已取消")
@@ -74,6 +84,7 @@ class TranslationWorker(JobThread):
             cap_id = task['cap_id']
             base_dir = task['base_dir']
             ch_title = task['ch_title']
+            ctx.report(i, total, f"正在翻译：{ch_title}")
             manga_id = int(task.get('manga_id') or 0)
             force_retranslate = bool(task.get('force_retranslate', False))
             glossary = task.get('glossary', '') # 获取术语表
@@ -103,6 +114,10 @@ class TranslationWorker(JobThread):
             os.makedirs(trans_dir, exist_ok=True)
             state_path = os.path.join(trans_dir, STATE_FILE_NAME)
             dialogue_cache_path = os.path.join(trans_dir, DIALOGUE_CACHE_FILE_NAME)
+            if force_retranslate:
+                for old in (state_path, dialogue_cache_path):
+                    if os.path.isfile(old):
+                        shutil.copy2(old, old + ".previous")
             previous_states = None if force_retranslate else load_page_states(state_path)
             state_exists = previous_states is not None
             _page_states = dict(previous_states or {})
@@ -126,10 +141,11 @@ class TranslationWorker(JobThread):
                 self.log_signal.emit(f"检测到 {failed_before} 页上次未成功，将自动重试")
 
             try:
+                staging = tempfile.TemporaryDirectory(prefix=".translation-", dir=trans_dir)
                 # Find images recursively to handle potential subdirectories (like double-nested chapters)
                 def sort_key(path):
-                    numbers = re.findall(r"\d+", os.path.basename(path))
-                    return (not numbers, int(numbers[-1]) if numbers else 0, path.casefold())
+                    return [int(t) if t.isdigit() else t.casefold()
+                            for t in re.split(r"(\d+)", os.path.basename(path))]
 
                 images = sorted(iter_raw_images(chapter_dir), key=sort_key)
                 if len({os.path.basename(path).casefold() for path in images}) != len(images):
@@ -152,6 +168,8 @@ class TranslationWorker(JobThread):
                 chapter_dialogue_pairs = []
 
                 def _retry_single_page(img_idx_display, src_path, dst_path, img_name, page_state, start_attempt=1):
+                    final_path = os.path.join(trans_dir, img_name)
+                    dst_path = os.path.join(staging.name, img_name)
                     attempts = max(1, int(page_retries) + 1)
                     page_status = "failed"
                     last_error = ""
@@ -160,6 +178,8 @@ class TranslationWorker(JobThread):
                         if ctx.cancelled:
                             break
                         try:
+                            if os.path.isfile(dst_path):
+                                os.remove(dst_path)
                             stats = {}
                             if attempt == 1:
                                 self.log_signal.emit(f"  - [{img_idx_display}/{total_imgs}] 处理中: {img_name}")
@@ -188,6 +208,7 @@ class TranslationWorker(JobThread):
 
                         failed_bubbles = int(stats.get("failed_bubbles") or 0)
                         if success and failed_bubbles == 0 and os.path.isfile(dst_path):
+                            os.replace(dst_path, final_path)
                             page_status = "ok"
                             page_state.update({"status": "ok", "attempts": attempt,
                                                "failed_bubbles": 0, "updated": time.time()})
@@ -237,7 +258,7 @@ class TranslationWorker(JobThread):
                 if low_rpm_mode and len(pending_pages) > 1 and hasattr(self.pipeline, "process_chapter_batch"):
                     index_map = {src: (disp, dst, name, state)
                                  for disp, src, dst, name, state in pending_pages}
-                    pairs = [(src, dst) for _disp, src, dst, _name, _state in pending_pages]
+                    pairs = [(src, os.path.join(staging.name, name)) for _disp, src, dst, name, _state in pending_pages]
                     self.log_signal.emit(f"  - 已启用低 RPM 限流适配：准备跨页合并处理 {len(pairs)} 页...")
                     batch_gen = self.pipeline.process_chapter_batch(
                         pairs, glossary=glossary,
@@ -251,6 +272,7 @@ class TranslationWorker(JobThread):
                             disp, _dst, img_name, page_state = index_map[src_path]
                             failed_bubbles = int((stats or {}).get("failed_bubbles") or 0)
                             if success and failed_bubbles == 0 and os.path.isfile(dst_path):
+                                os.replace(dst_path, _dst)
                                 page_status = "ok"
                                 attempt = 1
                                 last_error = ""
@@ -290,6 +312,7 @@ class TranslationWorker(JobThread):
                                 hard_failed += 1
                                 self.log_signal.emit(
                                     f"  - 失败: {img_name}（已重试 {attempt} 次，{last_error or '未知原因'}）")
+                            ctx.report(i, total, f"{ch_title}：{disp}/{total_imgs} 页")
                     finally:
                         close_gen = getattr(batch_gen, "close", None)
                         if callable(close_gen):
@@ -306,6 +329,7 @@ class TranslationWorker(JobThread):
                             release_gpu_memory()
                         if ctx.cancelled:
                             break
+                        ctx.report(i, total, f"{ch_title}：{disp}/{total_imgs} 页")
                         if page_status == "ok":
                             ok_pages += 1
                         elif page_status == "partial":
@@ -325,13 +349,13 @@ class TranslationWorker(JobThread):
                         save_page_states(state_path, _page_states)
                     from core.database import db
                     completed = (not ctx.cancelled) and (ok_pages == total_imgs)
+                    record = db.get_chapter_by_id(cap_id)
+                    legacy = (dict(total=total_imgs, downloaded_pages=total_imgs)
+                              if record and not record.page_total and record.downloaded_flag else {})
                     db.repos.chapters.set_media_state(
-                        cap_id,
-                        downloaded=1,
-                        downloaded_pages=total_imgs,
+                        cap_id, **legacy,
                         translated=int(completed),
                         translated_pages=ok_pages,
-                        total=total_imgs,
                     )
 
                 if not ctx.cancelled:
@@ -339,6 +363,7 @@ class TranslationWorker(JobThread):
                         self.log_signal.emit(f"跳过：{ch_title} 目录里没有找到图片")
                     else:
                         if ok_pages == total_imgs:
+                            completed_chapters += 1
                             self.chapter_finished.emit(cap_id)
                         else:
                             self.log_signal.emit(
@@ -379,7 +404,12 @@ class TranslationWorker(JobThread):
                                 )
                                 added = g_stats.get("added") or []
                                 if added:
-                                    db.update_manga_glossary(manga_id, serialize_glossary(merged_store))
+                                    with db._database.transaction(immediate=True):
+                                        latest = db.get_manga_detail(manga_id)["glossary"] or ""
+                                        if latest == glossary:
+                                            db.update_manga_glossary(manga_id, serialize_glossary(merged_store))
+                                        else:
+                                            self.log_signal.emit("术语表已被手动修改，跳过本次自动写入")
                                     preview = "、".join(added[:5]) + ("..." if len(added) > 5 else "")
                                     self.log_signal.emit(f"  - 术语表静默追加 {len(added)} 条新词: {preview}")
                             except Exception as g_err:      # noqa: BLE001
@@ -396,5 +426,12 @@ class TranslationWorker(JobThread):
                 logger.error(f"Chapter failed {ch_title}: {e}", exc_info=True)
                 if not ctx.cancelled:
                     self.log_signal.emit(f"章节处理错误: {e}")
+            finally:
+                if "staging" in locals():
+                    staging.cleanup()
+                    del staging
+            if not ctx.cancelled:
+                ctx.report(i + 1, total)
+        return completed_chapters
 
 

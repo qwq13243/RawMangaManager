@@ -1,0 +1,100 @@
+[
+  {
+    "case": "naverko",
+    "time": "2026-12-12T03:40:09.040072+00:00",
+    "ok": true,
+    "stage": "image",
+    "matches": 1,
+    "title": "화산귀환",
+    "rows": 20,
+    "first": "Ch.192 · 186화",
+    "published": "2026-12-08",
+    "images": 97,
+    "size": [
+      690,
+      1600
+    ]
+  },
+  {
+    "case": "bestChallenge",
+    "time": "2026-12-12T03:40:22.232036+00:00",
+    "ok": true,
+    "stage": "image",
+    "matches": 10,
+    "title": "사랑사랑사랑",
+    "rows": 20,
+    "first": "Ch.52 · 45화 + 나쁜공지",
+    "published": "2012-04-12",
+    "images": 3,
+    "size": [
+      690,
+      9000
+    ]
+  },
+  {
+    "case": "challenge",
+    "time": "2026-12-12T03:40:23.803749+00:00",
+    "ok": true,
+    "stage": "image",
+    "matches": 10,
+    "title": "사랑사랑사랑",
+    "rows": 4,
+    "first": "Ch.4 · 4",
+    "published": "2013-06-01",
+    "images": 1,
+    "size": [
+      690,
+      3286
+    ]
+  },
+  {
+    "case": "weekday",
+    "time": "2026-12-12T03:40:24.985819+00:00",
+    "ok": true,
+    "stage": "search",
+    "matches": 121,
+    "up": 115
+  },
+  {
+    "case": "rawdevart",
+    "time": "2026-12-12T03:40:25.266868+00:00",
+    "ok": true,
+    "stage": "image",
+    "matches": 5,
+    "title": "Kingdom",
+    "rows": 899,
+    "first": "第897話",
+    "published": "2026-12-12T02:01:03.000Z",
+    "images": 19,
+    "size": [
+      850,
+      1200
+    ]
+  },
+  {
+    "case": "thirteendl",
+    "time": "2026-12-12T03:40:42.620996+00:00",
+    "ok": true,
+    "stage": "index",
+    "matches": 13,
+    "title": "キングダム -KINGDOM- raw 第01-81巻",
+    "rows": 90,
+    "first": "第81巻",
+    "published": null,
+    "mirrors": 673,
+    "archive": "not tested"
+  },
+  {
+    "case": "mangazip",
+    "time": "2026-12-12T03:41:04.625418+00:00",
+    "ok": true,
+    "stage": "index",
+    "matches": 10,
+    "title": "キングダム -KINGDOM- 第01-81巻",
+    "rows": 65,
+    "first": "第81巻",
+    "published": null,
+    "mirrors": 78,
+    "archive": "not tested"
+  }
+]

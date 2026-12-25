@@ -1,8 +1,11 @@
 from PySide6.QtWidgets import QPushButton, QWidget, QApplication
-from PySide6.QtCore import Qt, Signal, QTimer, QMimeData, QPoint
+from PySide6.QtCore import (QEasingCurve, Qt, Signal, QTimer, QMimeData, QPoint,
+                            QParallelAnimationGroup, QPropertyAnimation)
 from PySide6.QtGui import QDrag, QPixmap, QPainter, QColor
 import os
-import time
+import logging
+
+logger = logging.getLogger(__name__)
 
 class DraggableCard(QPushButton):
     """
@@ -23,7 +26,48 @@ class DraggableCard(QPushButton):
 
     def _dbg(self, msg: str) -> None:
         if self._debug_ui:
-            print(f"[UI][{time.strftime('%H:%M:%S')}] Card#{self.manga_id} {msg}", flush=True)
+            logger.info("Card #%s %s", self.manga_id, msg)
+
+    def enterEvent(self, event):
+        self._animate_cover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate_cover(False)
+        super().leaveEvent(event)
+
+    def set_cover_art(self, cover, badge):
+        self._cover_label = cover
+        self._unread = badge
+        self._cover_rest = cover.pos()
+        self._cover_animation = QParallelAnimationGroup(self)
+        shadow = cover.graphicsEffect()
+        for target, name in ((cover, b"pos"), (shadow, b"blurRadius"),
+                             (shadow, b"yOffset"), (shadow, b"color")):
+            animation = QPropertyAnimation(target, name)
+            animation.setDuration(160)
+            animation.setEasingCurve(QEasingCurve.OutCubic)
+            self._cover_animation.addAnimation(animation)
+        self._cover_animation.animationAt(0).valueChanged.connect(self.place_unread_badge)
+
+    def place_unread_badge(self):
+        cover, badge = self._cover_label, self._unread
+        badge.move(cover.x() + cover.width() - badge.width() - 8, cover.y() + 8)
+
+    def _animate_cover(self, hovered):
+        group = getattr(self, "_cover_animation", None)
+        if group is None:
+            return
+        group.stop()
+        motion = self._cover_rest - QPoint(0, 4) if hovered else self._cover_rest
+        shadow = self._cover_label.graphicsEffect()
+        start = (self._cover_label.pos(), shadow.blurRadius(), shadow.yOffset(), shadow.color())
+        end = (24.0, 8.0, QColor(14, 165, 233, 52)) if hovered else (14.0, 4.0, QColor(15, 23, 42, 26))
+        for index, (current, target) in enumerate(zip(start, (motion, *end))):
+            animation = group.animationAt(index)
+            animation.setStartValue(current)
+            animation.setEndValue(target)
+        group.start()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -125,7 +169,7 @@ class MangaGridWidget(QWidget):
 
     def _dbg(self, msg: str) -> None:
         if self._debug_ui:
-            print(f"[UI][{time.strftime('%H:%M:%S')}] Grid {msg}", flush=True)
+            logger.info("Grid %s", msg)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasText():

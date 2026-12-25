@@ -5,18 +5,22 @@ import logging
 import threading
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QRectF, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
+    QApplication,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -31,14 +35,43 @@ from core.saber.glossary import (
     parse_glossary,
     serialize_glossary,
 )
+from ui.theme import build_global_qss
+from ui.visuals import ToggleSwitch, line_icon
 
 logger = logging.getLogger("GlossaryDialog")
 
 _SOURCE_COLORS = {
-    "manual": "#1565C0",
-    "web": "#2E7D32",
-    "auto": "#EF6C00",
+    "manual": ("#E0F2FE", "#075985"),
+    "web": ("#DCFCE7", "#166534"),
+    "auto": ("#FFEDD5", "#9A3412"),
 }
+
+
+class SourceBadgeDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        return QSize(max(76, hint.width() + 24), hint.height())
+
+    def paint(self, painter, option, index):
+        row = QStyleOptionViewItem(option)
+        self.initStyleOption(row, index)
+        text, row.text = row.text, ""
+        style = row.widget.style() if row.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, row, painter, row.widget)
+        background, ink = _SOURCE_COLORS.get(index.data(Qt.UserRole), _SOURCE_COLORS["manual"])
+        width = row.fontMetrics.horizontalAdvance(text) + 20
+        height = min(row.rect.height() - 4, row.fontMetrics.height() + 7)
+        bounds = QRectF(0, 0, width, height)
+        bounds.moveCenter(QRectF(row.rect).center())
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(background))
+        painter.drawRoundedRect(bounds, height / 2, height / 2)
+        painter.setPen(QColor(ink))
+        painter.setFont(row.font)
+        painter.drawText(bounds, Qt.AlignCenter, text)
+        painter.restore()
 
 
 class _WebGlossaryLookupThread(QThread):
@@ -117,83 +150,94 @@ class GlossaryDialog(QDialog):
             raw_glossary = manga_info["glossary"] or ""
         self.store = parse_glossary(raw_glossary)
 
-        title = (
+        self._title = (
             (manga_info["title_zh"] or manga_info["title_jp"] or manga_info["title_romaji"])
             if manga_info is not None else ""
         )
-        self.setWindowTitle(f"术语表与角色备忘 - {title}" if title else "术语表与角色备忘")
-        self.resize(780, 520)
+        self.setWindowTitle(f"术语表与角色备忘 - {self._title}" if self._title else "术语表与角色备忘")
+        self.resize(920, 640)
+        self.setStyleSheet(build_global_qss())
         self._init_ui()
         self._reload_table()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
 
         # 顶部：联网补全与增量选项
         top_row = QHBoxLayout()
-        self.btn_web_lookup = QPushButton("🌐 联网查译名 / 校准术语")
-        self.btn_web_lookup.setStyleSheet(
-            "background: #E8F5E9; color: #2E7D32; font-weight: bold; padding: 5px 10px;"
-        )
+        self.btn_web_lookup = QPushButton(line_icon("sources", "#FFFFFF"), "联网查译名 / 校准术语")
+        self.btn_web_lookup.setProperty("primary", True)
         self.btn_web_lookup.clicked.connect(self.start_web_lookup)
 
-        self.chk_skip_updated = QCheckBox("仅更新/校准新增条目（跳过已联网与手改项）")
+        self.chk_skip_updated = ToggleSwitch("仅更新/校准新增条目（跳过已联网与手改项）")
         self.chk_skip_updated.setChecked(True)
         self.chk_skip_updated.setToolTip(
             "勾选后，之前已通过联网更新过或手动修改过的词条保持不动，"
             "仅校准后续翻译自动追加的新术语并补充联网新发现的角色。"
         )
 
-        self.btn_pick_subject = QPushButton("🔍 换一部作品")
+        self.btn_pick_subject = QPushButton(line_icon("refresh"), "换一部作品")
         self.btn_pick_subject.setToolTip("若自动匹配到的 Bangumi 作品不对，可手动搜索并切换")
         self.btn_pick_subject.clicked.connect(self.pick_bangumi_subject)
 
         top_row.addWidget(self.btn_web_lookup)
-        top_row.addWidget(self.chk_skip_updated)
-        top_row.addStretch()
+        top_row.addWidget(self.chk_skip_updated, 1)
         top_row.addWidget(self.btn_pick_subject)
         layout.addLayout(top_row)
 
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #555; font-size: 11px;")
+        self.lbl_status = QLabel("", objectName="secondary", textFormat=Qt.PlainText)
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
-        self._refresh_status_label()
 
         # 中部：术语表格
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["日文原文", "中文译名", "备注（性别/称呼/极简口吻）", "来源"])
+        surface = QFrame(objectName="surface")
+        surface_layout = QVBoxLayout(surface)
+        surface_layout.setContentsMargins(14, 14, 14, 12)
+        surface_layout.setSpacing(12)
+        self.table = QTableWidget(0, 4, objectName="glossaryTable")
+        self.table.setHorizontalHeaderLabels(["日文原文", "中文译名", "备注", "来源"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        vertical = self.table.verticalHeader()
+        vertical.hide()
+        vertical.setSectionResizeMode(QHeaderView.Fixed)
+        vertical.setDefaultSectionSize(38)
+        self.table.setItemDelegateForColumn(3, SourceBadgeDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Interactive)
         header.setSectionResizeMode(1, QHeaderView.Interactive)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.setColumnWidth(0, 170)
-        self.table.setColumnWidth(1, 150)
+        header.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 202)
+        self.table.setColumnWidth(1, 182)
+        self.table.setColumnWidth(3, 86)
+        for column in range(3):
+            self.table.horizontalHeaderItem(column).setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table.horizontalHeaderItem(3).setTextAlignment(Qt.AlignCenter)
         self.table.itemChanged.connect(self._on_item_changed)
-        layout.addWidget(self.table, 1)
+        surface_layout.addWidget(self.table, 1)
 
         hint = QLabel(
             "提示：双击单元格可直接修改（修改后自动标记为「手动」锁定，后续自动/联网更新永不覆盖）；"
-            "悬停中文译名可查看台港别名参考。"
+            "悬停中文译名可查看台港别名参考。", objectName="secondary"
         )
-        hint.setStyleSheet("color: gray; font-size: 10px;")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
+        surface_layout.addWidget(hint)
+        layout.addWidget(surface, 1)
 
         # 底部按钮
         bottom_row = QHBoxLayout()
-        self.btn_add = QPushButton("➕ 新增条目")
+        self.btn_add = QPushButton(line_icon("add"), "新增条目")
         self.btn_add.clicked.connect(self.add_empty_row)
-        self.btn_del = QPushButton("🗑 删除选中")
+        self.btn_del = QPushButton(line_icon("delete"), "删除选中")
         self.btn_del.clicked.connect(self.delete_selected_rows)
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
-        self.btn_save = QPushButton("💾 保存术语表")
-        self.btn_save.setStyleSheet("background: #1976D2; color: white; font-weight: bold; padding: 5px 14px;")
+        self.btn_save = QPushButton(line_icon("save", "#FFFFFF"), "保存术语表")
+        self.btn_save.setProperty("primary", True)
         self.btn_save.clicked.connect(self.save_and_close)
 
         bottom_row.addWidget(self.btn_add)
@@ -204,15 +248,15 @@ class GlossaryDialog(QDialog):
         layout.addLayout(bottom_row)
 
     def _refresh_status_label(self, extra: str = ""):
-        parts: List[str] = []
+        parts = [f"当前共 {self.table.rowCount()} 条术语"]
+        if self._title:
+            parts.append(f"当前作品：{self._title}")
         sub = self.store.web_subject
         if isinstance(sub, dict) and sub.get("id"):
             name_cn = sub.get("name_cn") or ""
             name_jp = sub.get("name") or ""
             display = f"{name_cn}（{name_jp}）" if name_cn and name_jp and name_cn != name_jp else (name_cn or name_jp)
             parts.append(f"已关联 Bangumi 作品：{display}")
-        else:
-            parts.append(f"当前共 {len(self.store.entries)} 条术语")
         if extra:
             parts.append(extra)
         self.lbl_status.setText(" | ".join(parts))
@@ -223,9 +267,6 @@ class GlossaryDialog(QDialog):
         item.setData(Qt.UserRole, source)
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
         item.setTextAlignment(Qt.AlignCenter)
-        color = _SOURCE_COLORS.get(source)
-        if color is not None:
-            item.setForeground(QColor(color))
         self.table.setItem(row, 3, item)
 
     def _reload_table(self):
@@ -236,6 +277,7 @@ class GlossaryDialog(QDialog):
                 self._append_entry_row(entry)
         finally:
             self._loading_table = False
+        self._refresh_status_label()
 
     def _append_entry_row(self, entry: GlossaryEntry) -> int:
         row = self.table.rowCount()
@@ -286,25 +328,21 @@ class GlossaryDialog(QDialog):
             self._loading_table = False
         self.table.setCurrentCell(row, 0)
         self.table.editItem(self.table.item(row, 0))
+        self._refresh_status_label()
 
     def delete_selected_rows(self):
         rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
         for row in rows:
             self.table.removeRow(row)
+        self._refresh_status_label()
 
     def _set_busy(self, busy: bool, msg: str = ""):
-        if busy:
-            self.btn_web_lookup.setText("⏹ 停止查询")
-            self.btn_web_lookup.setStyleSheet(
-                "background: #FFEBEE; color: #C62828; font-weight: bold; padding: 5px 10px;"
-            )
-            self.btn_web_lookup.setEnabled(True)
-        else:
-            self.btn_web_lookup.setText("🌐 联网查译名 / 校准术语")
-            self.btn_web_lookup.setStyleSheet(
-                "background: #E8F5E9; color: #2E7D32; font-weight: bold; padding: 5px 10px;"
-            )
-            self.btn_web_lookup.setEnabled(True)
+        self.btn_web_lookup.setText("停止查询" if busy else "联网查译名 / 校准术语")
+        self.btn_web_lookup.setIcon(line_icon("stop", "#9F1239") if busy else line_icon("sources", "#FFFFFF"))
+        self.btn_web_lookup.setProperty("busy", busy)
+        style = self.btn_web_lookup.style()
+        style.unpolish(self.btn_web_lookup)
+        style.polish(self.btn_web_lookup)
         self.btn_pick_subject.setEnabled(not busy)
         self.btn_save.setEnabled(not busy)
         if msg:

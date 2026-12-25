@@ -67,9 +67,14 @@ def coerce_value(key: str, raw: Any) -> Any:
     return spec.coerce(raw) if spec else raw
 
 
+REMOTE_DOMAINS_DEFAULT_URL = "https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json"
+
 # ---------------------------------------------------------------- 设置项登记表
 # kind 只用于类型化读取；default 与历史上 init_db 里的默认值保持一致。
 _CHECKS = (
+    ("remote_domains_url", str, REMOTE_DOMAINS_DEFAULT_URL),
+    ("remote_domains_auto_sync", bool, True),
+    ("http_proxy", str, ""),
     ("base_dir", str, ""),                       # 真正默认值在 default_settings() 里按系统目录计算
     ("translator_path", str, ""),
     ("translator_args", str, "-input {path}"),
@@ -98,7 +103,7 @@ _CHECKS = (
     ("saber_max_retries", int, 3),
     ("saber_rpm_limit", int, 60),
     ("saber_low_rpm_mode", bool, False),
-    ("saber_auto_glossary", bool, True),         # 每话翻完自动静默增量提取术语表（不联网）
+    ("saber_auto_glossary", bool, False),  # 需要明确启用额外的模型调用
     ("saber_glossary_api_enabled", bool, False), # 启用独立的术语表/联网查译名专用 API
     ("saber_glossary_provider", str, "custom"),
     ("saber_glossary_base_url", str, ""),

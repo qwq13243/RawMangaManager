@@ -9,9 +9,9 @@ if sys.stderr is None:
 if __name__ == "__main__":
     import logging
     from core.bootstrap import bootstrap_runtime
-    from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
     from ui.main_window import MainWindow
+    from ui.theme import apply_application_theme
 
     bootstrap_runtime()
     stream = sys.stdout if sys.stdout is not None else sys.stderr
@@ -21,7 +21,7 @@ if __name__ == "__main__":
         handlers=[logging.StreamHandler(stream)],
     )
     app = QApplication(sys.argv)
-    app.setFont(QFont("Segoe UI", 10))
+    apply_application_theme(app)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
