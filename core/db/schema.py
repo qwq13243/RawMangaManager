@@ -20,7 +20,7 @@ from typing import Callable, Dict, List
 
 from .connection import Database
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff')
 _ILLEGAL = re.compile(r'[\\/:*?"<>|]')
@@ -263,12 +263,45 @@ def _migrate_4_identity(db, report):
     db.execute("UPDATE settings SET value='0' WHERE key='saber_auto_glossary'")
 
 
+def _migrate_5_chapter_hygiene(db: Database, report: MigrationReport) -> None:
+    """异常跳空话号标记 + 用户主动屏蔽的异常章节表。"""
+    from .parsing import detect_outlier_chapter_ids
+
+    if _add_column_if_missing(db, "chapters", "is_outlier", "INTEGER DEFAULT 0"):
+        report.repaired["added_column.chapters.is_outlier"] = 1
+    with db.transaction() as cursor:
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS ignored_chapters (
+                   manga_id INTEGER NOT NULL,
+                   release_key TEXT NOT NULL,
+                   url TEXT DEFAULT '',
+                   chapter_str TEXT DEFAULT '',
+                   title_original TEXT DEFAULT '',
+                   ignored_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (manga_id, release_key)
+               )"""
+        )
+        by_manga: Dict[int, list] = {}
+        for row in cursor.execute("SELECT id, manga_id, chapter_num, source_site FROM chapters"):
+            by_manga.setdefault(int(row["manga_id"]), []).append(
+                (int(row["id"]), row["chapter_num"], row["source_site"] or "")
+            )
+        outlier_ids = []
+        for rows in by_manga.values():
+            outlier_ids.extend(detect_outlier_chapter_ids(rows))
+        cursor.execute("UPDATE chapters SET is_outlier=0 WHERE COALESCE(is_outlier, 0) <> 0")
+        if outlier_ids:
+            cursor.executemany("UPDATE chapters SET is_outlier=1 WHERE id=?", [(cid,) for cid in outlier_ids])
+            report.repaired["marked_outlier_chapters"] = len(outlier_ids)
+
+
 MIGRATIONS: List[Migration] = [
     Migration(0, "基础表结构（settings / manga / chapters 及历史增量列）", _migrate_0_create_tables),
     Migration(1, "章节页数字段 + 查询索引 + 按磁盘真相修复媒体状态", _migrate_1_page_counts),
     Migration(2, "章节断点阅读页码字段 last_read_page", _migrate_2_last_read_page),
-    Migration(4, "稳定发布标识与订阅基线", _migrate_4_identity),
     Migration(3, "章节更新时间与作品最近阅读记录", _migrate_3_ux_and_timestamps),
+    Migration(4, "稳定发布标识与订阅基线", _migrate_4_identity),
+    Migration(5, "异常话号标记与章节屏蔽表", _migrate_5_chapter_hygiene),
 ]
 
 

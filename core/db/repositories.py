@@ -6,9 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
-import hashlib
 import re
-from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Sequence
@@ -17,7 +15,8 @@ from .connection import Database
 from .models import (CHAPTER_COLUMNS, CHAPTER_SELECT, MANGA_COLUMNS, MANGA_SELECT,
                      Chapter, ChapterView, MangaChapterSummary, RecentReading, chapter_from_row, manga_detail_view,
                      manga_list_view)
-from .parsing import parse_chapter_label
+from .parsing import (chapter_release_key, detect_outlier_chapter_ids,
+                      nicomanga_chapter_number, parse_chapter_label)
 
 _UNSET = object()
 _CHAPTER_SUMMARY = """
@@ -31,7 +30,8 @@ _CHAPTER_SUMMARY = """
                       END)
                     THEN 1 ELSE 0 END) AS unread_count,
            CASE WHEN MAX(source_site IN ('naverko','thirteendl','mangazip')) THEN
-             (SELECT v.title_original FROM chapters v WHERE v.manga_id=chapters.manga_id
+             (SELECT v.title_original FROM chapters v
+              WHERE v.manga_id=chapters.manga_id AND COALESCE(v.is_outlier, 0) = 0
               ORDER BY v.chapter_num DESC, v.id DESC LIMIT 1)
            ELSE '' END AS latest_label,
            COALESCE((
@@ -44,10 +44,11 @@ _CHAPTER_SUMMARY = """
                   + (CASE WHEN COALESCE(v.read_status, 0) = 2 THEN 2
                           WHEN COALESCE(v.read_status, 0) = 1 THEN 1
                           ELSE 0 END)
-             FROM chapters v WHERE v.manga_id=chapters.manga_id
+             FROM chapters v WHERE v.manga_id=chapters.manga_id AND COALESCE(v.is_outlier, 0) = 0
              ORDER BY v.chapter_num DESC, v.id DESC LIMIT 1
            ), 0) AS latest_flags
     FROM chapters
+    WHERE COALESCE(is_outlier, 0) = 0
 """
 
 
@@ -131,7 +132,8 @@ class MangaRepo:
 
     def unread_ids(self) -> set[int]:
         rows = self.db.query("SELECT DISTINCT manga_id FROM chapters "
-                             "WHERE COALESCE(read_status,0) <> 2 AND (is_downloaded=1 OR is_translated=1)")
+                             "WHERE COALESCE(is_outlier,0) = 0 AND COALESCE(read_status,0) <> 2 "
+                             "AND (is_downloaded=1 OR is_translated=1)")
         return {int(row[0]) for row in rows}
 
     def list_models(self) -> List[sqlite3.Row]:
@@ -221,6 +223,7 @@ class MangaRepo:
     def delete(self, manga_id: int) -> None:
         with self.db.transaction() as cursor:
             cursor.execute("DELETE FROM chapters WHERE manga_id=?", (int(manga_id),))
+            cursor.execute("DELETE FROM ignored_chapters WHERE manga_id=?", (int(manga_id),))
             cursor.execute("DELETE FROM manga WHERE id=?", (int(manga_id),))
 
 
@@ -249,7 +252,7 @@ class ChapterRepo:
         return {row["manga_id"]: self._summary_from_row(row) for row in rows}
 
     def summarize_manga(self, manga_id: int) -> MangaChapterSummary:
-        row = self.db.query_one(_CHAPTER_SUMMARY + " WHERE manga_id=? GROUP BY manga_id", (manga_id,))
+        row = self.db.query_one(_CHAPTER_SUMMARY + " AND manga_id=? GROUP BY manga_id", (manga_id,))
         return self._summary_from_row(row) if row is not None else MangaChapterSummary()
 
     def list_legacy(self, manga_id: int):
@@ -286,6 +289,27 @@ class ChapterRepo:
 
     # ---------- 写 ----------
 
+    @staticmethod
+    def _refresh_outliers(cursor, manga_id: int) -> set[int]:
+        rows = [
+            (int(row["id"]), row["chapter_num"], row["source_site"] or "")
+            for row in cursor.execute(
+                "SELECT id, chapter_num, source_site FROM chapters WHERE manga_id=?",
+                (int(manga_id),),
+            )
+        ]
+        outlier_ids = detect_outlier_chapter_ids(rows)
+        cursor.execute(
+            "UPDATE chapters SET is_outlier=0 WHERE manga_id=? AND COALESCE(is_outlier, 0) <> 0",
+            (int(manga_id),),
+        )
+        if outlier_ids:
+            cursor.executemany(
+                "UPDATE chapters SET is_outlier=1 WHERE id=?",
+                [(cid,) for cid in outlier_ids],
+            )
+        return outlier_ids
+
     def upsert_many(self, manga_id: int, chapters_data, source_name: str,
                     url_normalizer=None) -> SaveReport:
         """批量写入章节列表（单事务）。沿用历史 upsert 语义：不覆盖已下载/已翻译状态。"""
@@ -306,14 +330,19 @@ class ChapterRepo:
             raw_published = cap.get("published_at") or cap.get("updated_at")
             published = _timestamp(raw_published) if raw_published else ""
             number = float(cap.get("number", number))
+            url_num = nicomanga_chapter_number(url)
+            if url_num is not None:
+                url_float = float(url_num)
+                if abs(url_float - number) > 0.0001:
+                    number = url_float
+                    chapter_str = f"Ch.{url_num}"
+                    clean_title = f"Chapter {url_num}"
             raw = str(title).strip()
             if source_name in ("thirteendl", "mangazip", "naverko") or any(
                     part in raw for part in ("前編", "後編", "前篇", "后篇", "番外", "巻", "序章")):
                 clean_title = raw
                 chapter_str = raw
-            parsed = urlsplit(url)
-            identity = cap.get("release_id") or (parsed.path, parsed.query, parsed.fragment)
-            key = hashlib.sha256(repr((source_name.lower(), identity if url else raw)).encode()).hexdigest()
+            key = chapter_release_key(source_name, url, raw, release_id=str(cap.get("release_id") or ""))
             rows.append((int(manga_id), number, chapter_str, clean_title, url, dl_url,
                          source_name, published, key, raw))
 
@@ -322,6 +351,23 @@ class ChapterRepo:
 
         # 在读取章节前取得 SQLite 写锁，兼容没有唯一约束的旧库和多个程序实例。
         with self.db.transaction(immediate=True) as cursor:
+            ignored_keys = {
+                str(row["release_key"])
+                for row in cursor.execute(
+                    "SELECT release_key FROM ignored_chapters WHERE manga_id=?",
+                    (int(manga_id),),
+                )
+            }
+            if ignored_keys:
+                filtered_rows = []
+                for item in rows:
+                    if item[8] in ignored_keys:
+                        report.skipped += 1
+                    else:
+                        filtered_rows.append(item)
+                rows = filtered_rows
+                if not rows:
+                    return report
             stamp = _timestamp()
             newest = ""
             keys = {}
@@ -387,6 +433,12 @@ class ChapterRepo:
                     keys[key] = chapter_str
                 elif previous and previous[0][1] != values:
                     cursor.execute("UPDATE chapters SET raw_title=? WHERE id=?", (raw, cid))
+            outlier_ids = self._refresh_outliers(cursor, manga_id)
+            if outlier_ids:
+                cursor.executemany(
+                    "UPDATE chapters SET new_release=0 WHERE id=?",
+                    [(cid,) for cid in outlier_ids],
+                )
             if newest:
                 _touch_manga(cursor, manga_id, newest)
         return report
@@ -458,7 +510,49 @@ class ChapterRepo:
         self.db.execute("UPDATE chapters SET last_read_page=? WHERE id=?", (max(0, int(page)), int(chapter_id)))
 
     def delete(self, chapter_id: int) -> None:
-        self.db.execute("DELETE FROM chapters WHERE id=?", (int(chapter_id),))
+        with self.db.transaction(immediate=True) as cursor:
+            row = cursor.execute("SELECT manga_id FROM chapters WHERE id=?", (int(chapter_id),)).fetchone()
+            cursor.execute("DELETE FROM chapters WHERE id=?", (int(chapter_id),))
+            if row is not None:
+                self._refresh_outliers(cursor, int(row["manga_id"]))
+
+    def ignore_and_delete(self, manga_id: int, chapter_id: int) -> bool:
+        """删除章节并将其 release_key 写入屏蔽表，防止后续更新章节时再被爬回。"""
+        with self.db.transaction(immediate=True) as cursor:
+            row = cursor.execute(
+                "SELECT id, manga_id, chapter_str, title_original, url, source_site, release_key, raw_title "
+                "FROM chapters WHERE id=? AND manga_id=?",
+                (int(chapter_id), int(manga_id)),
+            ).fetchone()
+            if row is None:
+                return False
+            key = str(row["release_key"] or "").strip()
+            if not key:
+                key = chapter_release_key(
+                    row["source_site"] or "",
+                    row["url"] or "",
+                    row["raw_title"] or row["title_original"] or row["chapter_str"] or "",
+                )
+            cursor.execute(
+                "INSERT OR REPLACE INTO ignored_chapters (manga_id, release_key, url, chapter_str, title_original) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (int(manga_id), key, row["url"] or "", row["chapter_str"] or "", row["title_original"] or ""),
+            )
+            cursor.execute("DELETE FROM chapters WHERE id=?", (int(chapter_id),))
+            cursor.execute(
+                "UPDATE manga SET last_read_chapter_id=0 WHERE id=? AND last_read_chapter_id=?",
+                (int(manga_id), int(chapter_id)),
+            )
+            self._refresh_outliers(cursor, int(manga_id))
+            return True
+
+    def list_ignored(self, manga_id: int) -> List[dict]:
+        rows = self.db.query(
+            "SELECT release_key, url, chapter_str, title_original, ignored_at "
+            "FROM ignored_chapters WHERE manga_id=? ORDER BY ignored_at DESC",
+            (int(manga_id),),
+        )
+        return [dict(row) for row in rows]
 
     def add_local(self, manga_id: int, chapter_str: str, title_original: str, local_path: str,
                   source_site: str = "local") -> int:

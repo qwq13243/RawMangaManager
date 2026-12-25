@@ -101,9 +101,13 @@ def exercise_real_shelf(window, db, books, artifacts):
     from core.db.models import MangaChapterSummary
     from ui.theme import current
 
+    from core.db.parsing import detect_outlier_chapter_ids
+
     summaries = db.repos.chapters.summarize_all_manga()
     for book in books:
-        chapters = db.get_chapters(book.id)
+        all_chapters = db.get_chapters(book.id)
+        outliers = detect_outlier_chapter_ids(all_chapters)
+        chapters = [ch for ch in all_chapters if ch[0] not in outliers]
         latest = chapters[0] if chapters else None
         expected = MangaChapterSummary(
             latest[9] if latest else None,

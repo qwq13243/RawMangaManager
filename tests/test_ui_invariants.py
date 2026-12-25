@@ -1722,6 +1722,60 @@ def test_library_card_rings_hide_unread_badge_and_show_read_ratio():
         _cleanup()
 
 
+def test_outlier_chapter_excluded_from_catchup_and_marked_in_detail():
+    """源站错号（如 160~164 跳到 211）不顶高水位线、不进追更队列，并在详情页标出疑似错号。"""
+    from app.services.tasks import Scope, TaskContext, TaskKind, build_tasks, download_watermark
+    from ui.dialogs import DetailDialog
+    from ui.release_review import pending_releases
+
+    ids, _ = _prepare_db(manga_count=1, chapters=0)
+    try:
+        db = get_db()
+        mid = ids[0]
+        caps = [
+            {"title": f"第{n}話", "url": f"https://klmanga.bond/manga-raw/demo/chapter-{n}/"}
+            for n in (160, 161, 162, 163, 164)
+        ]
+        db.save_chapters(mid, caps, "klmanga")
+        db.save_chapters(mid, caps + [
+            {"title": "第211話", "url": "https://klmanga.bond/manga-raw/demo/chapter-211/"},
+        ], "klmanga")
+
+        models = db.get_chapter_models(mid)
+        by_num = {c.number: c for c in models}
+        # 假设用户已下到 161，同时异常的 211 也曾被误下过
+        db.repos.chapters.set_media_state(by_num[161.0].id, local_path="/fake/ch161", downloaded=1, total=10, downloaded_pages=10)
+        db.repos.chapters.set_media_state(by_num[211.0].id, local_path="/fake/ch211", downloaded=1, total=10, downloaded_pages=10)
+
+        models = db.get_chapter_models(mid)
+        wm = download_watermark(models, verify_disk=False)
+        assert wm == 161.0, f"异常话号不应顶高下载水位线，期望 161.0，实际 {wm}"
+
+        tasks = build_tasks(models, TaskKind.DOWNLOAD, Scope.CATCHUP,
+                            context=TaskContext(manga_id=mid), watermark=wm, verify_disk=False)
+        assert [t.chapter_num for t in tasks] == [162.0, 163.0, 164.0], \
+            f"追更任务应跳过 211 并正常拿到 162~164: {[t.chapter_num for t in tasks]}"
+
+        # 追更清单也不应包含异常话号
+        review_ids = {r["id"] for r in pending_releases(db)}
+        assert by_num[211.0].id not in review_ids
+
+        # 详情页列表应给 211 标出 UserRole+1=True（疑似错号），164 为 False
+        dialog = _isolate_dialog(DetailDialog(mid))
+        try:
+            _app.processEvents()
+            flags = {}
+            for idx in range(dialog.list_widget.count()):
+                it = dialog.list_widget.item(idx)
+                cap = it.data(Qt.UserRole)
+                flags[cap[9]] = bool(it.data(Qt.UserRole + 1))
+            assert flags[211.0] is True and flags[164.0] is False, flags
+        finally:
+            dialog.close()
+    finally:
+        _cleanup()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

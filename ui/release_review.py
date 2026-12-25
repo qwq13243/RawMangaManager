@@ -21,6 +21,7 @@ def pending_releases(db):
                COALESCE(NULLIF(m.title_zh,''),NULLIF(m.title_jp,''),m.title_romaji) AS book
         FROM chapters c JOIN manga m ON c.manga_id=m.id
         WHERE m.is_following=1 AND c.new_release=1 AND c.is_downloaded=0 AND c.url!=''
+              AND COALESCE(c.is_outlier, 0)=0
         ORDER BY m.sort_order, m.id, c.chapter_num DESC, c.id DESC
     """)
     for row in raw_rows:

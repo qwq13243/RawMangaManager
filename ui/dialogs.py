@@ -544,6 +544,8 @@ class DetailDialog(QDialog):
         mark_read = menu.addAction("标记已读")
         mark_unread = menu.addAction("标记未读")
         remove = menu.addAction("删除本话缓存")
+        menu.addSeparator()
+        ignore_remove = menu.addAction("删除并屏蔽此异常话")
         chosen = menu.exec(self.list_widget.viewport().mapToGlobal(pos))
         if chosen == download:
             self.download_selected()
@@ -563,6 +565,31 @@ class DetailDialog(QDialog):
                 self.load_chapters()
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, "无法删除缓存", str(error))
+        elif chosen == ignore_remove:
+            selected_caps = [it.data(Qt.UserRole) for it in self._selected_items() if it.data(Qt.UserRole)]
+            if not selected_caps:
+                selected_caps = [cap]
+            label = selected_caps[0][1] if len(selected_caps) == 1 else f"选中的 {len(selected_caps)} 话"
+            if QMessageBox.question(
+                    self,
+                    "确认删除并屏蔽异常话",
+                    f"将彻底删除 {label} 并加入屏蔽列表（后续更新章节不再重新抓回）。\n"
+                    f"若已有本地缓存也会一并移至回收目录 .rmm-trash。确定继续吗？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+            ) == QMessageBox.Yes:
+                removed_count = 0
+                for target in selected_caps:
+                    try:
+                        remove_chapter_cache(self.manga_id, target[0])
+                    except (OSError, ValueError):
+                        pass
+                    if db.ignore_and_delete_chapter(self.manga_id, target[0]):
+                        removed_count += 1
+                self.load_chapters()
+                self.log(f"已删除并屏蔽 {removed_count} 条异常章节记录。")
+                if self.parent() and hasattr(self.parent(), "refresh_grid"):
+                    self.parent().refresh_grid()
 
     def on_reading_finished(self, cap_id):
         # 标绿，状态2，并清空断点页码
@@ -571,18 +598,23 @@ class DetailDialog(QDialog):
         self.load_chapters()
         self.log("章节阅读完成。")
         
-        # 自动跳转逻辑
+        # 自动跳转逻辑（跳过疑似错号的孤立异常章节）
+        from core.db.parsing import detect_outlier_chapter_ids
         chapters = db.get_chapters(self.manga_id)
+        outliers = detect_outlier_chapter_ids(chapters)
         curr_idx = -1
         for i, cap in enumerate(chapters):
             if cap[0] == cap_id:
                 curr_idx = i
                 break
-                
+
         # chapters 列表已经是 DESC(降序) 排列的 (例如：102话, 101话, 100话)
-        # 如果当前在 100话 (索引2)，下一话 101话 的索引就是 curr_idx - 1 (即1)
-        if curr_idx > 0:
-            next_cap = chapters[curr_idx - 1]
+        next_cap = None
+        for idx in range(curr_idx - 1, -1, -1):
+            if chapters[idx][0] not in outliers:
+                next_cap = chapters[idx]
+                break
+        if next_cap is not None:
             self.log(f"自动跳转到下一话: {next_cap[1]}")
             self.open_reader(next_cap, start_page=0)
         else:
@@ -640,14 +672,16 @@ class DetailDialog(QDialog):
         # 以前是「每章一条 UPDATE + 一次 commit」，几百章就是几百次落盘，打开详情页会卡。
         self.list_widget.setUpdatesEnabled(False)
         try:
+            from core.db.parsing import detect_outlier_chapter_ids
             self.list_widget.clear()
-            chapters = db.get_chapters(self.manga_id)
-            if self.chapter_order.currentIndex() == 1:
-                chapters = reversed(chapters)
-            
+            all_chapters = db.get_chapters(self.manga_id)
+            outlier_ids = detect_outlier_chapter_ids(all_chapters)
+            chapters = reversed(all_chapters) if self.chapter_order.currentIndex() == 1 else all_chapters
+
             context = self._task_context()
             for cap in chapters:
                 cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num = cap
+                is_outlier = cap_id in outlier_ids
                 task = to_chapter_task(cap, TaskKind.TRANSLATE, context)
                 actual_images, trans_images = task.raw_images, task.trans_images
                 is_dl = int(actual_images > 0 and not task.is_partial())
@@ -671,15 +705,17 @@ class DetailDialog(QDialog):
                     read_mark = " 🟢[已读]"
                 
                 source_tag = "" if source_site == "local" else (f"[{source_site}]" if source_site else "")
+                outlier_tip = "（疑似源站错号，已自动排除追更，可右键删除并屏蔽）" if is_outlier else ""
                 text = f"{status_text} {ch_str} - {orig_title} {source_tag}{progress_text}{read_mark}"
                 
                 item = QListWidgetItem(text)
-                item.setToolTip(text)
+                item.setToolTip(text + outlier_tip)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Unchecked) 
                 # 存入 item 的 UserRole 数据同样是 10 元组，保持一致性
                 new_cap = (cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num)
                 item.setData(Qt.UserRole, new_cap)
+                item.setData(Qt.UserRole + 1, is_outlier)
                 self.list_widget.addItem(item)
             
         finally:

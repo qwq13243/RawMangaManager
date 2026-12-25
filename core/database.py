@@ -277,6 +277,9 @@ class DBHelper:
     def delete_chapter(self, chapter_id):
         self.repos.chapters.delete(chapter_id)
 
+    def ignore_and_delete_chapter(self, manga_id, chapter_id):
+        return self.repos.chapters.ignore_and_delete(manga_id, chapter_id)
+
     def sync_chapter_media_state(self, state_by_chapter):
         """批量回写"扫描磁盘得到的状态"（单事务）：{chapter_id: (is_dl, is_tr, local_path)}。"""
         return self.repos.chapters.sync_media_state(0, state_by_chapter)

@@ -20,7 +20,7 @@ CHAPTER_COLUMNS = (
     "id", "manga_id", "chapter_num", "chapter_str", "title_original",
     "url", "dl_url", "source_site", "is_downloaded", "local_path",
     "is_translated", "read_status", "page_total", "page_downloaded", "page_translated",
-    "last_read_page", "published_at", "updated_at",
+    "last_read_page", "published_at", "updated_at", "is_outlier",
 )
 CHAPTER_SELECT = ", ".join(CHAPTER_COLUMNS)
 
@@ -61,6 +61,7 @@ class Chapter:
     last_read_page: int = 0
     published_at: str = ""
     updated_at: str = ""
+    is_outlier: int = 0
 
     # ---- 派生状态（页数已知时以页数为准，否则回落到历史布尔列）----
     @property
@@ -133,6 +134,7 @@ def chapter_from_row(row) -> Chapter:
         last_read_page=int(field("last_read_page", 0)),
         published_at=str(field("published_at", "")),
         updated_at=str(field("updated_at", "")),
+        is_outlier=int(field("is_outlier", 0)),
     )
 
 

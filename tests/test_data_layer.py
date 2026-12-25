@@ -385,6 +385,61 @@ def test_v2_to_v3_preserves_library_and_tracks_updates_and_reading():
             facade._database.close_all()
 
 
+def test_chapter_hygiene_url_calibration_outlier_and_ignore():
+    """验证三层异常章节防护：NicoManga URL 校对、孤立跳空异常标记与恢复、删除并屏蔽不回弹。"""
+    from core.database import DBHelper
+    from core.db.parsing import detect_outlier_chapter_ids
+
+    with tempfile.TemporaryDirectory() as tmp:
+        helper = DBHelper(os.path.join(tmp, "hygiene.db"))
+        try:
+            # 1. NicoManga 标题漏小数点（Chapter 131 vs URL c13.1）应按 URL 校准为 Ch.13.1 并去重
+            m_nico = helper.add_manga({"romaji": "nico_test", "url": "https://nicomanga.com/manga2085/8512e72a"})
+            helper.save_chapters(m_nico, [
+                {"title": "Chapter 13.1", "url": "https://nicomanga.com/manga2085/8512e72a/chapter-c13.1i77409.html"},
+                {"title": "Chapter 13.2", "url": "https://nicomanga.com/manga2085/8512e72a/chapter-c13.2i77906.html"},
+            ], "nicomanga")
+            helper.save_chapters(m_nico, [
+                {"title": "Chapter 131", "url": "https://nicomanga.com/manga2085/8512e72a/chapter-c13.1i77409.html"},
+            ], "nicomanga")
+            nico_nums = [c.number for c in helper.get_chapter_models(m_nico)]
+            assert nico_nums == [13.2, 13.1], f"NicoManga URL 校准失败: {nico_nums}"
+
+            # 2. 孤立跳空异常话号（160..164 + 211）自动标记 is_outlier=1 且不污染书架摘要
+            m_kl = helper.add_manga({"romaji": "kl_test", "url": "https://klmanga.bond/manga-raw/sample/"})
+            base_caps = [
+                {"title": f"第{n}話", "url": f"https://klmanga.bond/manga-raw/sample/chapter-{n}/"}
+                for n in range(160, 165)
+            ]
+            helper.save_chapters(m_kl, base_caps, "klmanga")
+            helper.save_chapters(m_kl, base_caps + [
+                {"title": "第211話", "url": "https://klmanga.bond/manga-raw/sample/chapter-211/"},
+            ], "klmanga")
+            models = helper.get_chapter_models(m_kl)
+            by_num = {c.number: c for c in models}
+            assert by_num[211.0].is_outlier == 1
+            assert by_num[164.0].is_outlier == 0
+            summary = helper.repos.chapters.summarize_manga(m_kl)
+            assert summary.latest_number == 164.0, f"异常话号不应污染书架最新话: {summary}"
+
+            # 3. 删除并屏蔽后，即使源站域名漂移（klmanga.net）也不再重新爬回
+            assert helper.ignore_and_delete_chapter(m_kl, by_num[211.0].id) is True
+            report = helper.save_chapters(m_kl, base_caps + [
+                {"title": "第211話", "url": "https://klmanga.net/manga-raw/sample/chapter-211/"},
+            ], "klmanga")
+            assert report.skipped >= 1
+            assert 211.0 not in {c.number for c in helper.get_chapter_models(m_kl)}
+
+            # 4. 边界不误杀：章节数不足 5、稀疏跳号、或顶部已形成 >=3 话连续集群均不判异常
+            assert detect_outlier_chapter_ids([(1, 1.0, "klmanga"), (2, 2.0, "klmanga"), (3, 3.0, "klmanga"), (4, 200.0, "klmanga")]) == set()
+            assert detect_outlier_chapter_ids([(i, float(n), "klmanga") for i, n in enumerate((10, 30, 50, 70, 95), 1)]) == set()
+            assert detect_outlier_chapter_ids([(i, float(n), "klmanga") for i, n in enumerate((160, 161, 162, 163, 164, 211, 212, 213), 1)]) == set()
+            # 正常连载追近到 20 话内自动解除异常
+            assert detect_outlier_chapter_ids([(i, float(n), "klmanga") for i, n in enumerate((192, 193, 194, 195, 211), 1)]) == set()
+        finally:
+            helper._database.close_all()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

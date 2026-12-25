@@ -21,7 +21,7 @@ from enum import Enum
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 from app.services.translation_state import IMAGE_EXTENSIONS, STATE_FILE_NAME, iter_raw_images, load_page_states
-from core.db.parsing import nicomanga_chapter_number
+from core.db.parsing import detect_outlier_chapter_ids, nicomanga_chapter_number
 from fast_scrapers import clean_filename
 
 logger = logging.getLogger("manga.services.tasks")
@@ -487,11 +487,13 @@ def _needs_url(task: ChapterTask) -> bool:
 def download_watermark(chapters: Iterable[Any], verify_disk: bool = True, *,
                        base_dir: str = "", manga_title: str = "") -> Optional[float]:
     """取最新完整章节的话数，兼容书库中尚未写入数据库的已下载图片。"""
+    chapter_list = list(chapters or ())
+    outliers = detect_outlier_chapter_ids(chapter_list)
     context = TaskContext(base_dir=base_dir, manga_title=manga_title)
     watermark = None
-    for chapter in chapters or []:
+    for chapter in chapter_list:
         task = to_chapter_task(chapter, TaskKind.DOWNLOAD, context, verify_disk=verify_disk)
-        if not task or task.is_partial():
+        if not task or task.is_partial() or task.chapter_id in outliers:
             continue
         if (task.really_downloaded() or (base_dir and task.raw_images)) and (
                 watermark is None or task.chapter_num > watermark):
@@ -515,11 +517,13 @@ def translate_watermark(chapters: Iterable[Any], verify_disk: bool = True, *,
 
     一章都没翻完过时返回 None，表示"能翻的都要翻"。
     """
+    chapter_list = list(chapters or ())
+    outliers = detect_outlier_chapter_ids(chapter_list)
     context = TaskContext(base_dir=base_dir or "", manga_title=manga_title or "")
     watermark: Optional[float] = None
-    for chapter in chapters or []:
+    for chapter in chapter_list:
         task = to_chapter_task(chapter, TaskKind.TRANSLATE, context, verify_disk=verify_disk)
-        if task is None or not task.really_translated():
+        if task is None or task.chapter_id in outliers or not task.really_translated():
             continue
         if watermark is None or task.chapter_num > watermark:
             watermark = task.chapter_num
@@ -553,12 +557,14 @@ def build_tasks(chapters: Iterable[Any], kind: TaskKind, scope: Scope = Scope.PE
     - `translate_watermark`：调用方可额外指定翻译的话数下限，任务话数必须大于此值。
     """
     criteria = criteria or FilterCriteria()
+    chapter_list = list(chapters or ())
+    outliers = detect_outlier_chapter_ids(chapter_list) if scope is Scope.CATCHUP else set()
     catchup_translation = kind is TaskKind.TRANSLATE and scope is Scope.CATCHUP
     translation_limit = translate_watermark
     tasks: List[ChapterTask] = []
-    for chapter in chapters or []:
+    for chapter in chapter_list:
         task = to_chapter_task(chapter, kind, context, verify_disk=verify_disk)
-        if task is None:
+        if task is None or task.chapter_id in outliers:
             continue
         if catchup_translation and task.really_translated():
             if translation_limit is None or task.chapter_num > translation_limit:
