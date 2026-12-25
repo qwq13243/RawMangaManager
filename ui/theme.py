@@ -54,9 +54,9 @@ class Palette:
     text_primary: str = "#0F172A"
     text_secondary: str = "#475569"
     card_bg: str = "transparent"
-    border_pending: str = "transparent"
-    border_reading: str = "transparent"
-    border_done: str = "transparent"    # 最新章已读完
+    border_pending: str = "#F59E0B"     # 最新话未下载或未翻译（暖琥珀黄）
+    border_reading: str = "#0EA5E9"     # 最新话已翻译待阅读（清澈天蓝）
+    border_done: str = "transparent"    # 最新话已读完或无章节
     dot_unread: str = "#FB7185"
     dot_done: str = "#10B981"
     dot_none: str = "#94A3B8"
@@ -85,15 +85,32 @@ def current() -> Theme:
 
 def card_style(theme: Theme, border_color: str) -> str:
     m = theme.metrics
+    p = theme.palette
+    radius = m.radius + 2
+    if border_color == p.border_pending:
+        bg = "rgba(255, 251, 235, 224)"
+        hover_bg = "rgba(254, 243, 199, 242)"
+        hover_border = "#D97706"
+    elif border_color == p.border_reading:
+        bg = "rgba(240, 249, 255, 230)"
+        hover_bg = "rgba(224, 242, 254, 245)"
+        hover_border = p.accent_hover
+    else:
+        bg = p.card_bg
+        hover_bg = "rgba(255, 255, 255, 175)"
+        hover_border = "#CBD5E1"
     return f"""
                 DraggableCard {{
-                    background: {theme.palette.card_bg}; 
-                    border: 1px solid {border_color};
-                    border-radius: {m.radius}px; 
+                    background: {bg};
+                    border: 2px solid {border_color};
+                    border-radius: {radius}px;
                     padding: 0;
                     text-align: center;
                 }}
-                DraggableCard:hover {{ background: transparent; border-color: {border_color}; }}
+                DraggableCard:hover {{
+                    background: {hover_bg};
+                    border: 2px solid {hover_border};
+                }}
             """
 
 

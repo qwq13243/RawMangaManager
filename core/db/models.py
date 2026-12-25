@@ -278,6 +278,9 @@ class MangaChapterSummary:
     latest_read_number: float | None = None
     unread_count: int = 0
     latest_label: str = ""
+    latest_downloaded: bool = False
+    latest_translated: bool = False
+    latest_read_status: int = 0
 
 
 @dataclass(frozen=True)

@@ -104,10 +104,15 @@ def exercise_real_shelf(window, db, books, artifacts):
     summaries = db.repos.chapters.summarize_all_manga()
     for book in books:
         chapters = db.get_chapters(book.id)
+        latest = chapters[0] if chapters else None
         expected = MangaChapterSummary(
-            chapters[0][9] if chapters else None,
+            latest[9] if latest else None,
             next((chapter[9] for chapter in chapters if chapter[8] == 2), None),
             sum(chapter[8] != 2 and (chapter[4] or chapter[7]) for chapter in chapters),
+            summaries.get(book.id, MangaChapterSummary()).latest_label,
+            bool(latest[4]) if latest else False,
+            bool(latest[7]) if latest else False,
+            int(latest[8]) if latest else 0,
         )
         assert summaries.get(book.id, MangaChapterSummary()) == expected
     statements = []
@@ -129,7 +134,8 @@ def exercise_real_shelf(window, db, books, artifacts):
     artwork = window._get_scaled_cover(card._state['cover'], *card._cover_size)
     assert artwork.devicePixelRatio() == 2 and artwork.width() == metrics.cover_w * 2
     assert not cover.pixmap().isNull()
-    assert not hasattr(card, "_status_label") and " · " in card._state['progress']
+    assert not hasattr(card, "_status_label") and (" / " in card._state['progress'] or card._state['progress'] == "暂无章节")
+    assert not badge.isVisible()
     center = card.rect().center()
     QApplication.sendEvent(card, QEnterEvent(QPointF(center), QPointF(card.mapTo(window, center)),
                                              QPointF(card.mapToGlobal(center))))

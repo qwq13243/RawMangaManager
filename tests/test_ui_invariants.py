@@ -1672,6 +1672,56 @@ def test_glossary_badges_paint_three_distinct_sources():
         table.close()
 
 
+def test_library_card_rings_hide_unread_badge_and_show_read_ratio():
+    """书架卡片恢复黄/蓝状态外圈，隐藏右上角红点数字，并在副标题显示已读/全部话数。"""
+    from ui.main_window import MainWindow
+    from ui.theme import current
+
+    ids, _ = _prepare_db(manga_count=3, chapters=5)
+    try:
+        db = get_db()
+        # 书 0：最新话未翻译（但已有其他未读已翻章）→ 应显示黄色外圈，且不显示 +N 角标
+        ch0 = db.get_chapters(ids[0])
+        db.repos.chapters.set_media_state(ch0[1][0], downloaded=1, translated=1, total=5, downloaded_pages=5, translated_pages=5)
+        db.repos.chapters.set_read_status(ch0[2][0], 2)   # 已读到第 3 话
+        db.repos.chapters.set_media_state(ch0[0][0], downloaded=1, translated=0, total=5, downloaded_pages=5, translated_pages=0)
+
+        # 书 1：最新话已下载且已翻译，尚未读完 → 应显示蓝色外圈
+        ch1 = db.get_chapters(ids[1])
+        db.repos.chapters.set_read_status(ch1[1][0], 2)   # 已读到第 4 话
+        db.repos.chapters.set_media_state(ch1[0][0], downloaded=1, translated=1, total=5, downloaded_pages=5, translated_pages=5)
+
+        # 书 2：最新话已读完（但历史旧章未读）→ 应为无彩色外圈，且绝不显示 +N 角标
+        ch2 = db.get_chapters(ids[2])
+        db.repos.chapters.set_media_state(ch2[1][0], downloaded=1, translated=1, total=5, downloaded_pages=5, translated_pages=5)
+        db.repos.chapters.set_media_state(ch2[0][0], downloaded=1, translated=1, total=5, downloaded_pages=5, translated_pages=5)
+        db.repos.chapters.set_read_status(ch2[0][0], 2)
+
+        win = MainWindow()
+        try:
+            win.show()
+            _app.processEvents()
+            palette = current().palette
+            by_id = {card.manga_id: card for card in win.current_cards}
+
+            c0, c1, c2 = by_id[ids[0]], by_id[ids[1]], by_id[ids[2]]
+            assert c0._state["border"] == palette.border_pending and palette.border_pending in c0.styleSheet()
+            assert c1._state["border"] == palette.border_reading and palette.border_reading in c1.styleSheet()
+            assert c2._state["border"] == palette.border_done and palette.border_pending not in c2.styleSheet() and palette.border_reading not in c2.styleSheet()
+
+            for card in (c0, c1, c2):
+                assert not card._unread.isVisible(), f"卡片 {card.manga_id} 右上角未读角标不应显示"
+
+            assert c0._state["progress"] == "已读 3 / 5 话", c0._state["progress"]
+            assert c1._state["progress"] == "已读 4 / 5 话", c1._state["progress"]
+            assert c2._state["progress"] == "已读 5 / 5 话", c2._state["progress"]
+            assert "尚无更新记录" not in c0._progress_label.text()
+        finally:
+            win.close()
+    finally:
+        _cleanup()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

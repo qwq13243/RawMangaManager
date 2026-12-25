@@ -622,6 +622,7 @@ class MainWindow(QMainWindow):
             card._cover_size = (target_width, target_height)
             self._apply_card_cover(lbl_img, state['cover'], target_width, target_height)
             badge = QLabel(cover_slot, objectName="unread", alignment=Qt.AlignCenter)
+            badge.hide()
             add_shadow(badge, 6, 2, 36)
             card.set_cover_art(lbl_img, badge)
 
@@ -657,25 +658,39 @@ class MainWindow(QMainWindow):
 
         def display(number):
             if number is None:
-                return "—"
+                return "-"
             return str(int(number)) if float(number).is_integer() else str(number)
 
-        latest_text = f"第 {display(latest)} 话" if latest is not None else "暂无章节"
-        if getattr(summary, "latest_label", ""):
-            latest_text = summary.latest_label.partition(" · ")[2] or summary.latest_label
+        latest_label = getattr(summary, "latest_label", "") or ""
         if latest is None:
-            status_tooltip = latest_text
-        elif latest_read is not None and abs(latest_read - latest) < 0.001:
-            status_tooltip = "已读完最新章节"
+            progress_text = "暂无章节"
+            border_color = _PALETTE.border_done
+            status_tooltip = "暂无章节"
         else:
-            status_tooltip = ("最新发布 · " + latest_text if getattr(summary, "latest_label", "")
-                              else f"已读: {display(latest_read)} / 最新: {display(latest)}")
+            read_display = display(latest_read)
+            latest_display = display(latest)
+            if latest_label and abs(float(latest)) < 0.001:
+                progress_text = latest_label.partition(" · ")[2] or latest_label
+            else:
+                progress_text = f"已读 {read_display} / {latest_display} 话"
+
+            if summary.latest_read_status == 2:
+                border_color = _PALETTE.border_done
+                status_prefix = "已读完最新话"
+            elif not summary.latest_downloaded or not summary.latest_translated:
+                border_color = _PALETTE.border_pending
+                status_prefix = "最新话待下载" if not summary.latest_downloaded else "最新话待翻译"
+            else:
+                border_color = _PALETTE.border_reading
+                status_prefix = "最新话已翻待看"
+            status_tooltip = f"{status_prefix} · 已读 {read_display} / 最新 {latest_display} 话"
         return {
             'title': m_data.display_title,
-            'progress': f"{latest_text} · {self._relative_updated(m_data.last_updated_at)}",
+            'progress': progress_text,
+            'border': border_color,
             'status_tooltip': status_tooltip,
             'cover': resolve_cover_path(m_data.id, detail=m_data),
-            'unread': summary.unread_count,
+            'unread': 0,
         }
 
     @staticmethod
@@ -698,11 +713,9 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _refresh_unread_badge(card, count):
         badge = card._unread
-        badge.setText(f"+{count}")
-        badge.ensurePolished()
-        badge.setFixedSize(badge.fontMetrics().horizontalAdvance(badge.text()) + 12, 18)
+        badge.setText("")
         card.place_unread_badge()
-        badge.setVisible(count > 0)
+        badge.hide()
 
     def _apply_card_state(self, card, state, *, initialize=False):
         """增量刷新：只改变化的部分，不重建控件、不重解码封面。"""
@@ -711,11 +724,13 @@ class MainWindow(QMainWindow):
             if old.get(key) != state[key]:
                 label.ensurePolished()
                 label.setText(label.fontMetrics().elidedText(state[key], Qt.ElideRight, label.width()))
+        if initialize or old.get('border') != state['border']:
+            card.setStyleSheet(card_style(_THEME, state['border']))
         if old.get('status_tooltip') != state['status_tooltip'] or old.get('title') != state['title']:
             card.setToolTip(f"{state['title']}\n{state['status_tooltip']}")
         if not initialize and old.get('cover') != state['cover']:
             self._apply_card_cover(card._cover_label, state['cover'], *card._cover_size)
-        if old.get('unread') != state['unread']:
+        if initialize or old.get('unread') != state['unread']:
             self._refresh_unread_badge(card, state['unread'])
         card._state = state
 

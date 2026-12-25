@@ -33,7 +33,20 @@ _CHAPTER_SUMMARY = """
            CASE WHEN MAX(source_site IN ('naverko','thirteendl','mangazip')) THEN
              (SELECT v.title_original FROM chapters v WHERE v.manga_id=chapters.manga_id
               ORDER BY v.chapter_num DESC, v.id DESC LIMIT 1)
-           ELSE '' END AS latest_label
+           ELSE '' END AS latest_label,
+           COALESCE((
+             SELECT (CASE WHEN COALESCE(v.page_total, 0) > 0
+                          THEN (COALESCE(v.page_downloaded, 0) >= v.page_total)
+                          ELSE (COALESCE(v.is_downloaded, 0) <> 0) END) * 100
+                  + (CASE WHEN COALESCE(v.page_total, 0) > 0
+                          THEN (COALESCE(v.page_translated, 0) >= v.page_total)
+                          ELSE (COALESCE(v.is_translated, 0) <> 0) END) * 10
+                  + (CASE WHEN COALESCE(v.read_status, 0) = 2 THEN 2
+                          WHEN COALESCE(v.read_status, 0) = 1 THEN 1
+                          ELSE 0 END)
+             FROM chapters v WHERE v.manga_id=chapters.manga_id
+             ORDER BY v.chapter_num DESC, v.id DESC LIMIT 1
+           ), 0) AS latest_flags
     FROM chapters
 """
 
@@ -220,7 +233,16 @@ class ChapterRepo:
 
     @staticmethod
     def _summary_from_row(row) -> MangaChapterSummary:
-        return MangaChapterSummary(row["latest_number"], row["latest_read_number"], row["unread_count"], row["latest_label"] or "")
+        latest_flags = int(row["latest_flags"] or 0)
+        return MangaChapterSummary(
+            row["latest_number"],
+            row["latest_read_number"],
+            row["unread_count"],
+            row["latest_label"] or "",
+            bool(latest_flags // 100),
+            bool((latest_flags // 10) % 10),
+            latest_flags % 10,
+        )
 
     def summarize_all_manga(self) -> dict[int, MangaChapterSummary]:
         rows = self.db.query(_CHAPTER_SUMMARY + " GROUP BY manga_id")
