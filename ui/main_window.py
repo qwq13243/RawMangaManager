@@ -1160,7 +1160,10 @@ class MainWindow(QMainWindow):
         self._mark_core_task_part_done("trans", seq)
 
     def _refresh_card(self, manga_id):
-        """只更新一本书的卡片（下载进度事件带 manga_id 时用，避免整屏重建）。"""
+        """只更新一本书的卡片（下载/翻译/详情页状态变更时实时同步，避免整屏重建）。"""
+        if self.library.filters.checkedId() != 0:
+            self.request_refresh()
+            return
         card = next((c for c in getattr(self, 'current_cards', [])
                      if getattr(c, 'manga_id', None) == manga_id), None)
         if card is None:
@@ -1176,6 +1179,18 @@ class MainWindow(QMainWindow):
         except Exception:      # noqa: BLE001
             self.request_refresh()
 
+    def _refresh_active_detail(self, manga_id=None):
+        """后台追更下载/翻译有进展时，若详情页正打开同一本漫画则实时刷新其章节状态。"""
+        detail = getattr(self, "_detail", None)
+        if detail is None:
+            return
+        if manga_id is not None and detail.manga_id != manga_id:
+            return
+        try:
+            detail.load_chapters()
+        except Exception:      # noqa: BLE001
+            logger.debug("刷新详情页章节失败 manga=%s", manga_id, exc_info=True)
+
     def on_catchup_dl_event(self, data):
         if getattr(self, "_catchup_stopping", False) or getattr(self, "_closing", False):
             return
@@ -1183,8 +1198,10 @@ class MainWindow(QMainWindow):
             manga_id = data.get("manga_id")
             if manga_id:
                 self._refresh_card(manga_id)
+                self._refresh_active_detail(manga_id)
             else:
                 self.refresh_grid()
+                self._refresh_active_detail()
             contexts_map = getattr(self, "_catchup_contexts", None) or {}
             target_contexts = ([contexts_map[manga_id]] if manga_id in contexts_map
                                else list(contexts_map.values()))
@@ -1200,9 +1217,11 @@ class MainWindow(QMainWindow):
         elif data.get("type") == "done":
             self.lbl_dl_status.setText("下载情况: " + data.get("summary", "追更下载已结束"))
             self.refresh_grid()
+            self._refresh_active_detail()
 
     def on_catchup_trans_progress(self, cid):
         self.refresh_grid()
+        self._refresh_active_detail()
 
     def open_add(self):
         dlg = AddMangaDialog(self)
@@ -1221,6 +1240,7 @@ class MainWindow(QMainWindow):
                 return
             from ui.views.detail_view import DetailView
             page = DetailView(manga_id, self.queue, self.library.refresh_recent)
+            page.status_changed.connect(self._refresh_card)
             page.back.connect(lambda: self.navigate("library"))
             page.finished.connect(lambda: self.navigate("library"))
             self.stack.addWidget(page)
@@ -1229,6 +1249,9 @@ class MainWindow(QMainWindow):
             if old is not None:
                 self.stack.removeWidget(old)
                 old.dispose_when_idle()
+            self._refresh_card(manga_id)
+        else:
+            self._detail.load_chapters()
         self._nav["library"].setChecked(True)
         self._show_page(self._detail)
 

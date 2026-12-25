@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 class DetailDialog(QDialog):
     reading_progress_changed = Signal()
+    status_changed = Signal(int)
 
     def __init__(self, manga_id, parent=None, *, embedded=False):
         super().__init__(parent)
@@ -347,6 +348,7 @@ class DetailDialog(QDialog):
         if data and data.get("type") == "cover_downloaded":
             self.update_cover_display()
             self.log("封面已更新")
+            self.status_changed.emit(self.manga_id)
             if self.parent() and hasattr(self.parent(), 'refresh_grid'):
                 self.parent().refresh_grid()
         else:
@@ -359,6 +361,7 @@ class DetailDialog(QDialog):
                 if CoverService.set_cover(self.manga_id, f):
                     self.update_cover_display()
                     self.log("封面已更新")
+                    self.status_changed.emit(self.manga_id)
             except OSError as error:
                 self.log(f"保存封面失败：{error}")
 
@@ -496,6 +499,7 @@ class DetailDialog(QDialog):
         if revert_to_reading or latest_read_status == 0:
             db.update_chapter_read_status(cap_id, 1)
             latest_read_status = 1
+            self.status_changed.emit(self.manga_id)
         self.load_chapters()
         
         glossary = ""
@@ -557,12 +561,14 @@ class DetailDialog(QDialog):
                 if selected:
                     db.update_chapter_read_status(selected[0], 2 if chosen == mark_read else 0)
             self.load_chapters()
+            self.status_changed.emit(self.manga_id)
         elif chosen == remove and QMessageBox.question(
                 self, "确认移出缓存", f"将 {cap[1]} 的缓存移至书库回收目录 .rmm-trash？章节记录会保留。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             try:
                 remove_chapter_cache(self.manga_id, cap[0])
                 self.load_chapters()
+                self.status_changed.emit(self.manga_id)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, "无法删除缓存", str(error))
         elif chosen == ignore_remove:
@@ -588,6 +594,7 @@ class DetailDialog(QDialog):
                         removed_count += 1
                 self.load_chapters()
                 self.log(f"已删除并屏蔽 {removed_count} 条异常章节记录。")
+                self.status_changed.emit(self.manga_id)
                 if self.parent() and hasattr(self.parent(), "refresh_grid"):
                     self.parent().refresh_grid()
 
@@ -596,6 +603,7 @@ class DetailDialog(QDialog):
         db.update_chapter_read_status(cap_id, 2)
         db.update_chapter_last_read_page(cap_id, 0)
         self.load_chapters()
+        self.status_changed.emit(self.manga_id)
         self.log("章节阅读完成。")
         
         # 自动跳转逻辑（跳过疑似错号的孤立异常章节）
@@ -659,12 +667,13 @@ class DetailDialog(QDialog):
         self.update_cover_display()
         
         self.log("✅ 漫画元数据已保存！")
-        
+        self.status_changed.emit(self.manga_id)
         if hasattr(self.parent(), "refresh_grid"):
             self.parent().refresh_grid()
 
     def toggle_follow(self, state):
         db.update_manga_following(self.manga_id, 1 if state else 0)
+        self.status_changed.emit(self.manga_id)
         self.log(f"追更状态已更新: {'是' if state else '否'}")
 
     def load_chapters(self):
@@ -679,14 +688,29 @@ class DetailDialog(QDialog):
             chapters = reversed(all_chapters) if self.chapter_order.currentIndex() == 1 else all_chapters
 
             context = self._task_context()
+            drifted_media = {}
+            base_dir_norm = (
+                os.path.normcase(os.path.abspath(context.base_dir))
+                if context.base_dir and os.path.isdir(context.base_dir)
+                else ""
+            )
             for cap in chapters:
-                cap_id, ch_str, orig_title, url, is_dl, local_path, source_site, is_trans, read_status, chapter_num = cap
+                cap_id, ch_str, orig_title, url, orig_dl, orig_path, source_site, orig_tr, read_status, chapter_num = cap
                 is_outlier = cap_id in outlier_ids
                 task = to_chapter_task(cap, TaskKind.TRANSLATE, context)
                 actual_images, trans_images = task.raw_images, task.trans_images
                 is_dl = int(actual_images > 0 and not task.is_partial())
                 is_trans = int(task.really_translated())
-                local_path = task.chapter_dir or local_path
+                local_path = task.chapter_dir or orig_path
+
+                # 磁盘真相与数据库状态漂移时，批量回写一次（例如译图和原图都在盘上但库里 is_downloaded=0）
+                if actual_images > 0:
+                    if int(orig_dl) != is_dl or int(orig_tr) != is_trans or (local_path and local_path != (orig_path or "")):
+                        drifted_media[cap_id] = (is_dl, is_trans, local_path, actual_images, trans_images)
+                elif (int(orig_dl) or int(orig_tr)) and base_dir_norm and not task.is_partial():
+                    in_library = not orig_path or os.path.normcase(os.path.abspath(orig_path)).startswith(base_dir_norm)
+                    if in_library:
+                        drifted_media[cap_id] = (0, 0, "", 0, 0)
 
                 dl_icon = "✅" if is_dl else "⬜"
                 tr_icon = "✅" if is_trans else "⬜"
@@ -720,6 +744,12 @@ class DetailDialog(QDialog):
             
         finally:
             self.list_widget.setUpdatesEnabled(True)
+        if drifted_media:
+            try:
+                db.repos.chapters.sync_media_state(self.manga_id, drifted_media)
+                self.status_changed.emit(self.manga_id)
+            except Exception:      # noqa: BLE001
+                logger.debug("回写章节磁盘状态失败 manga=%s", self.manga_id, exc_info=True)
         self.chapter_filter.setTabText(0, f"全部 {self.list_widget.count()} " + ("卷包" if self.volume_mode else "话"))
         self._filter_chapters()
 
@@ -828,6 +858,7 @@ class DetailDialog(QDialog):
             else:
                 self.log("检查完成，但未获取到最新章节信息")
             self.load_chapters()
+            self.status_changed.emit(self.manga_id)
 
     def _confirm_retranslate(self, already_translated_count: int, total_count: int) -> bool:
         """选中的章节包含已翻译话数时，弹窗确认是否覆盖重翻（支持勾选“不再提示”）。"""
@@ -951,6 +982,7 @@ class DetailDialog(QDialog):
 
     def on_chapter_translated(self, cap_id):
         self.load_chapters()
+        self.status_changed.emit(self.manga_id)
 
     def open_folder(self):
         base_dir = db.get_setting("base_dir")
@@ -1086,12 +1118,14 @@ class DetailDialog(QDialog):
     def on_download_event(self, data):
         if data.get("type") == "progress":
             self.load_chapters()
+            self.status_changed.emit(self.manga_id)
         elif data.get("type") == "done":
             # [新增] 完成后禁用取消按钮
             self.btn_cancel.setEnabled(False)
             self.btn_cancel.setVisible(False) 
             self.log(data.get("summary", "下载任务已结束。"))
             self.load_chapters()
+            self.status_changed.emit(self.manga_id)
 
     def _volume_links(self, cid):
         from .volume_dialog import volume_links
@@ -1104,6 +1138,7 @@ class DetailDialog(QDialog):
         self.active_progress.show()
         self.log(result.summary)
         self.load_chapters()
+        self.status_changed.emit(self.manga_id)
         if not result.ok:
             QMessageBox.warning(self, "未导入", result.summary)
 
@@ -1327,6 +1362,7 @@ class DetailDialog(QDialog):
         self.trans_thread = None
         self.log("所有翻译任务已结束。")
         self.load_chapters()
+        self.status_changed.emit(self.manga_id)
 
     def cancel_translation(self):
         if is_alive(getattr(self, 'trans_thread', None)):

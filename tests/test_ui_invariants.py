@@ -1776,6 +1776,55 @@ def test_outlier_chapter_excluded_from_catchup_and_marked_in_detail():
         _cleanup()
 
 
+def test_detail_syncs_disk_state_and_updates_library_card_realtime():
+    """点进详情页时自动把磁盘已下/已译真相回写 DB 并实时更新卡片外圈，切换已读/未读也实时同步。"""
+    from ui.main_window import MainWindow
+    from ui.theme import current
+
+    ids, library = _prepare_db(manga_count=1, chapters=2)
+    try:
+        db = get_db()
+        mid = ids[0]
+        chapters = db.get_chapters(mid)
+        latest = chapters[0]
+        # 磁盘上已有完整原图与译图，但数据库模拟“is_downloaded=0, local_path=''”（类似旧数据漂移）
+        raw_dir = os.path.join(library, "Manga 0", latest[2], latest[2])
+        trans_dir = os.path.join(library, "Manga 0", latest[2], f"Trans_{latest[2]}")
+        os.makedirs(raw_dir, exist_ok=True)
+        os.makedirs(trans_dir, exist_ok=True)
+        for i in range(1, 4):
+            open(os.path.join(raw_dir, f"{i:03d}.jpg"), "wb").write(b"raw")
+            open(os.path.join(trans_dir, f"{i:03d}.jpg"), "wb").write(b"trans")
+        db.repos.chapters.set_media_state(latest[0], local_path="", downloaded=0, translated=1,
+                                          total=0, downloaded_pages=0, translated_pages=3)
+
+        win = MainWindow()
+        try:
+            win.show()
+            _app.processEvents()
+            palette = current().palette
+            card = next(c for c in win.current_cards if c.manga_id == mid)
+            # 初始时库里 is_downloaded=0 → 卡片为黄色外圈
+            assert card._state["border"] == palette.border_pending
+
+            # 点进卡片后，load_chapters 发现磁盘上已下已译，自动回写库并实时翻成蓝色外圈
+            win.open_detail(mid)
+            _app.processEvents()
+            row = db.get_chapter_by_id(latest[0])
+            assert int(row["is_downloaded"]) == 1 and int(row["is_translated"]) == 1
+            assert card._state["border"] == palette.border_reading, card._state
+
+            # 在详情页标记最新话已读 → 实时变成无彩色外圈，且副标题更新为 已读 2 / 2 话
+            win._detail.on_reading_finished(latest[0])
+            _app.processEvents()
+            assert card._state["border"] == palette.border_done, card._state
+            assert card._state["progress"] == "已读 2 / 2 话", card._state["progress"]
+        finally:
+            win.close()
+    finally:
+        _cleanup()
+
+
 def _run_all():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]

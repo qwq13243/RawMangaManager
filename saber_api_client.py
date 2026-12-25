@@ -350,10 +350,18 @@ class TranslationWorker(JobThread):
                     from core.database import db
                     completed = (not ctx.cancelled) and (ok_pages == total_imgs)
                     record = db.get_chapter_by_id(cap_id)
-                    legacy = (dict(total=total_imgs, downloaded_pages=total_imgs)
-                              if record and not record.page_total and record.downloaded_flag else {})
+                    media_patch = {}
+                    if total_imgs > 0:
+                        if record is None or not record.downloaded_flag or not (record.local_path or "").strip():
+                            media_patch["local_path"] = chapter_dir
+                            media_patch["downloaded"] = 1
+                        if record is None or not record.page_total:
+                            media_patch["total"] = total_imgs
+                            media_patch["downloaded_pages"] = total_imgs
+                        elif record.page_downloaded < total_imgs:
+                            media_patch["downloaded_pages"] = total_imgs
                     db.repos.chapters.set_media_state(
-                        cap_id, **legacy,
+                        cap_id, **media_patch,
                         translated=int(completed),
                         translated_pages=ok_pages,
                     )

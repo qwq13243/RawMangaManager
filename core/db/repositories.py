@@ -574,12 +574,31 @@ class ChapterRepo:
             return int(cursor.lastrowid)
 
     def sync_media_state(self, manga_id: int, state_by_chapter: Dict[int, tuple]) -> int:
-        """批量回写媒体状态（供 UI 扫描后一次提交）：{chapter_id: (dl, tr, path)}。"""
-        rows = []
-        for chapter_id, (is_dl, is_tr, local_path) in state_by_chapter.items():
-            rows.append((int(is_dl), int(is_tr), local_path or None, int(chapter_id)))
-        if not rows:
-            return 0
-        self.db.execute_many(
-            "UPDATE chapters SET is_downloaded=?, is_translated=?, local_path=? WHERE id=?", rows)
-        return len(rows)
+        """批量回写媒体状态（供 UI 扫描后一次提交）：
+        支持 {chapter_id: (dl, tr, path)} 或 {chapter_id: (dl, tr, path, dl_pages, tr_pages)}。
+        """
+        short_rows = []
+        full_rows = []
+        for chapter_id, entry in state_by_chapter.items():
+            if len(entry) >= 5:
+                is_dl, is_tr, local_path, dl_pages, tr_pages = entry[:5]
+                full_rows.append((
+                    int(is_dl), int(is_tr), local_path or None,
+                    max(0, int(dl_pages or 0)), max(0, int(tr_pages or 0)),
+                    int(chapter_id),
+                ))
+            else:
+                is_dl, is_tr, local_path = entry[:3]
+                short_rows.append((int(is_dl), int(is_tr), local_path or None, int(chapter_id)))
+        if short_rows:
+            self.db.execute_many(
+                "UPDATE chapters SET is_downloaded=?, is_translated=?, local_path=? WHERE id=?",
+                short_rows,
+            )
+        if full_rows:
+            self.db.execute_many(
+                "UPDATE chapters SET is_downloaded=?, is_translated=?, local_path=?, "
+                "page_downloaded=?, page_translated=? WHERE id=?",
+                full_rows,
+            )
+        return len(short_rows) + len(full_rows)
