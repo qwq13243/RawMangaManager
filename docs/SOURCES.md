@@ -1,4 +1,4 @@
-# 六源在线更新 · v1.0
+# 六源在线更新 · v1.0.1
 
 [返回主页](../README.md) · [查看源站配置](../domains.json) · [下载原始 JSON](https://raw.githubusercontent.com/qwq13243/RawMangaManager/main/domains.json) · [查看变更历史](https://github.com/qwq13243/RawMangaManager/commits/main/domains.json)
 
